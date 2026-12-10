@@ -1,0 +1,188 @@
+// End-to-end smoke test: real Chrome, real FileSystemDirectoryHandle (OPFS),
+// real IndexedDB. Covers the flows that pure unit tests cannot reach.
+
+import assert from 'node:assert/strict';
+
+import { indexKeys, seedGallery, thumbnailCacheInfo } from './seed.mjs';
+
+const IMAGE_COUNT = 11; // 10 root images + 1 nested, `notes.txt` ignored
+
+export async function runSmoke(page, { log = console.log } = {}) {
+  const step = (name) => log(`▸ ${name}`);
+
+  const expectCards = (count) =>
+    page.waitForFunction(
+      (expected) => document.querySelectorAll('.photo-card.is-loaded').length >= expected,
+      count,
+      { timeout: 30000 },
+    );
+
+  // ---------------------------------------------------------------- boot --
+  step('boot: empty state');
+  await page.goto(page.__baseUrl, { waitUntil: 'load' });
+  await page.waitForTimeout(400);
+  assert.equal(await page.locator('#galleryEmptyText').textContent(), '还没有关联图片目录');
+  assert.equal(await page.locator('#imageCount').textContent(), '尚未添加图片');
+  assert.equal(await page.locator('#galleryEmpty').isVisible(), true);
+
+  // -------------------------------------------------------------- gallery --
+  step('gallery: scan, masonry, thumbnails');
+  await seedGallery(page, { perFolder: 10 });
+  await page.reload({ waitUntil: 'load' });
+  await expectCards(IMAGE_COUNT);
+  await page.waitForTimeout(400);
+
+  assert.equal(await page.locator('.photo-card').count(), IMAGE_COUNT);
+  assert.match(await page.locator('#imageCount').textContent(), /1 个目录 · 11 张图片/);
+  assert.equal(await page.locator('.gallery-column').count(), 5);
+
+  const ratios = await page.locator('.photo-card .image-shell').evaluateAll((nodes) =>
+    nodes.map((node) => node.style.aspectRatio).filter(Boolean),
+  );
+  assert.ok(ratios.length >= 10, 'aspect ratios should come from the thumbnail dimensions');
+
+  step('gallery: sharded index + sharded thumbnail cache');
+  assert.deepEqual(await indexKeys(page), ['seed-dir#0000', 'seed-dir#meta'], 'index must be chunked with a meta record');
+  const cache = await thumbnailCacheInfo(page);
+  assert.ok(cache.count >= IMAGE_COUNT, 'thumbnails should be cached');
+  assert.equal(cache.hasBytesField, true, 'cache entries must record their byte size for the budget');
+  assert.deepEqual(Object.keys(cache.tiers), ['720'], 'desktop @2x should use the 720px tier');
+  const dpr = await page.evaluate(() => window.devicePixelRatio);
+  assert.ok(dpr >= 2, `this suite expects a 2x viewport, got ${dpr}`);
+
+  step('gallery: warm start paints from the cached index');
+  const warmStart = Date.now();
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('.photo-card', { timeout: 20000 });
+  log(`  first card after ${Date.now() - warmStart}ms`);
+  assert.ok((await page.locator('.photo-card').count()) >= IMAGE_COUNT);
+
+  // ------------------------------------------------------------- lightbox --
+  step('lightbox: open, caption, keyboard navigation');
+  await page.locator('.photo-card').first().click();
+  await page.waitForSelector('#lightbox[open]');
+  await page.waitForFunction(
+    () => {
+      const image = document.querySelector('#lightboxImage');
+      return image && image.complete && image.naturalWidth > 0;
+    },
+    null,
+    { timeout: 10000 },
+  );
+  const caption = await page.locator('#lightboxCaption').textContent();
+  assert.match(caption, /travel\/.*\.jpg · \d+ KB/);
+  assert.match(await page.locator('#lightboxImage').getAttribute('src'), /^blob:/);
+
+  await page.keyboard.press('ArrowRight');
+  await page.waitForTimeout(300);
+  assert.notEqual(await page.locator('#lightboxCaption').textContent(), caption, 'arrow key should move on');
+
+  step('lightbox: zoom, drag to pan, favorite');
+  await page.locator('#zoomIn').click();
+  assert.equal(await page.locator('#lightboxImage').evaluate((node) => node.style.getPropertyValue('--zoom')), '1.25');
+  const box = await page.locator('#lightboxImage').boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2 - 60, box.y + box.height / 2 - 40, { steps: 5 });
+  await page.mouse.up();
+  const pan = await page.locator('#lightboxImage').evaluate((node) => ({
+    x: node.style.getPropertyValue('--pan-x'),
+    y: node.style.getPropertyValue('--pan-y'),
+  }));
+  assert.notEqual(pan.x, '0px', 'dragging while zoomed should pan the image');
+  assert.equal(await page.locator('#lightbox').evaluate((node) => node.classList.contains('is-zoomed')), true);
+
+  await page.locator('#favoriteImage').click();
+  assert.equal(await page.locator('#favoriteImage').evaluate((node) => node.classList.contains('active')), true);
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('favorites')).length), 1);
+
+  step('lightbox: closing restores focus and releases the original-size URL');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(250);
+  assert.equal(await page.locator('#lightbox').evaluate((node) => node.open), false);
+  assert.equal(await page.locator('#lightboxImage').getAttribute('src'), null);
+  assert.match(await page.evaluate(() => document.activeElement?.className || ''), /photo-card/);
+
+  // --------------------------------------------------------------- locale --
+  step('locale: English and back');
+  await page.locator('#languageButton').click();
+  assert.equal(await page.locator('html').getAttribute('lang'), 'en');
+  assert.match(await page.locator('#imageCount').textContent(), /folders · \d+ images/);
+  assert.equal(await page.locator('#addButton span[data-i18n]').textContent(), 'Add folder');
+  assert.equal(await page.locator('#shuffleButton').getAttribute('aria-label'), 'Shuffle');
+  assert.equal(await page.locator('#previousImage').getAttribute('aria-label'), 'Previous');
+  assert.equal(await page.locator('#galleryEmptyText').textContent(), "Reconnect this gallery's folders");
+  await page.locator('#languageButton').click();
+  assert.equal(await page.locator('html').getAttribute('lang'), 'zh-CN');
+
+  // ------------------------------------------------------------ galleries --
+  step('galleries: create, switch, delete (two-step confirm)');
+  await page.locator('#galleryMenuButton').click();
+  await page.locator('#newGalleryButton').click();
+  await page.waitForSelector('#galleryDialog[open]');
+  await page.locator('#galleryNameInput').fill('Second');
+  await page.locator('#galleryForm button[type=submit]').click();
+  await page.waitForTimeout(600);
+  assert.equal(await page.locator('#currentGalleryName').textContent(), 'Second');
+  assert.equal(await page.locator('#imageCount').textContent(), '尚未添加图片');
+  assert.equal(await page.locator('#galleryEmpty').isVisible(), true);
+
+  await page.locator('#galleryMenuButton').click();
+  assert.equal(await page.locator('.gallery-option').count(), 2);
+  await page.locator('.gallery-option', { hasText: '默认图库' }).click();
+  await expectCards(IMAGE_COUNT);
+  assert.equal(await page.locator('#currentGalleryName').textContent(), '默认图库');
+
+  await page.locator('#galleryMenuButton').click();
+  const removeGallery = page.locator('.gallery-option-row', { hasText: 'Second' }).locator('.gallery-remove');
+  await removeGallery.click();
+  assert.equal(await removeGallery.textContent(), '确认删除');
+  await removeGallery.click();
+  await page.waitForTimeout(400);
+  await page.locator('#galleryMenuButton').click();
+  assert.equal(await page.locator('.gallery-option').count(), 1);
+  await page.keyboard.press('Escape');
+
+  // -------------------------------------------------------------- layouts --
+  step('layout: masonry re-flows on resize');
+  await page.setViewportSize({ width: 900, height: 800 });
+  await page.waitForTimeout(500);
+  assert.equal(await page.locator('.gallery-column').count(), 3);
+  assert.ok((await page.locator('.photo-card').count()) >= IMAGE_COUNT, 'resize keeps rendered cards');
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.waitForTimeout(500);
+  assert.equal(await page.locator('.gallery-column').count(), 5);
+
+  // --------------------------------------------------------- interactions --
+  step('filters: favorites only');
+  await page.locator('#favoriteFilter').click();
+  await page.waitForTimeout(500);
+  assert.equal(await page.locator('.photo-card').count(), 1);
+  await page.locator('#favoriteFilter').click();
+  await page.waitForTimeout(500);
+  assert.equal(await page.locator('.photo-card').count(), IMAGE_COUNT);
+
+  step('index: refresh rescans and keeps the gallery');
+  await page.locator('#refreshButton').click();
+  await page.waitForTimeout(1500);
+  assert.equal(await page.locator('.photo-card').count(), IMAGE_COUNT);
+  assert.match(await page.locator('#toast').textContent(), /刷新/);
+
+  step('folders: disable, enable');
+  await page.locator('#manageButton').click();
+  await page.waitForSelector('#directoryDialog[open]');
+  await page.locator('.toggle-button').click();
+  await page.waitForTimeout(600);
+  assert.equal(await page.locator('#galleryEmpty').isVisible(), true, 'disabling the only folder empties the gallery');
+  await page.locator('.toggle-button').click();
+  await expectCards(IMAGE_COUNT);
+
+  step('folders: remove prunes favorites, index and thumbnails');
+  await page.locator('.remove-button').click();
+  await page.waitForTimeout(600);
+  assert.equal(await page.locator('#galleryEmpty').isVisible(), true);
+  assert.equal(await page.locator('#imageCount').textContent(), '尚未添加图片');
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('favorites') || '[]').length), 0);
+  assert.deepEqual(await indexKeys(page), []);
+  assert.equal((await thumbnailCacheInfo(page)).count, 0);
+}
