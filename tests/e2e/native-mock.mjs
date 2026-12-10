@@ -1,0 +1,257 @@
+// Contract test for the native (Tauri) bridge.
+//
+// We cannot run the Rust side in a browser test, so `window.__TAURI__` is
+// mocked on top of the Origin Private File System: the mock obeys the exact
+// command names, arguments and payload shapes that src-tauri implements
+// (including the 8 byte thumbnail header). This catches bridge mistakes in the
+// web layer — wrong argument names, wrong response parsing, stale handles —
+// which `cargo check` cannot see.
+
+import assert from 'node:assert/strict';
+
+import { seedGallery, thumbnailCacheInfo } from './seed.mjs';
+
+/** Installs the mock before any page script runs. */
+export async function installNativeMock(page) {
+  await page.addInitScript(() => {
+    const IMAGE = /\.(jpe?g|png|gif|webp|bmp|avif|svg)$/i;
+    const files = new Map(); // absolute mock path -> File
+    const blobUrls = new Map();
+    const listeners = new Map();
+    const calls = [];
+    window.__mockCalls = calls;
+
+    const opfsRoot = () => navigator.storage.getDirectory();
+
+    async function directoryFor(path) {
+      const parts = path.split('/').filter(Boolean).slice(1); // drop "mock"
+      let handle = await opfsRoot();
+      for (const part of parts) handle = await handle.getDirectoryHandle(part);
+      return handle;
+    }
+
+    async function fileFor(path) {
+      const cached = files.get(path);
+      if (cached) return cached;
+      const parts = path.split('/').filter(Boolean).slice(1);
+      const name = parts.pop();
+      let handle = await opfsRoot();
+      for (const part of parts) handle = await handle.getDirectoryHandle(part);
+      const file = await (await handle.getFileHandle(name)).getFile();
+      files.set(path, file);
+      return file;
+    }
+
+    const invoke = async (command, args = {}) => {
+      calls.push({ command, args });
+      switch (command) {
+        case 'pick_folder':
+          return '/mock/picked';
+        case 'scan_folder': {
+          const root = await directoryFor(args.path);
+          const entries = [];
+          const walk = async (directory, prefix) => {
+            for await (const [name, entry] of directory.entries()) {
+              if (entry.kind === 'directory') {
+                await walk(entry, `${prefix}${name}/`);
+                continue;
+              }
+              if (!IMAGE.test(name)) continue;
+              const file = await entry.getFile();
+              const path = `${args.path}/${prefix}${name}`;
+              files.set(path, file);
+              entries.push({
+                name,
+                relative: `${prefix}${name}`,
+                path,
+                size: file.size,
+                modified: file.lastModified,
+              });
+            }
+          };
+          await walk(root, '');
+          entries.sort((left, right) => left.relative.localeCompare(right.relative));
+          return { name: args.path.split('/').filter(Boolean).pop(), entries };
+        }
+        case 'make_thumbnail': {
+          const file = await fileFor(args.path);
+          const bitmap = await createImageBitmap(file);
+          const scale = Math.min(1, args.width / bitmap.width);
+          const width = Math.max(1, Math.round(bitmap.width * scale));
+          const height = Math.max(1, Math.round(bitmap.height * scale));
+          const canvas = new OffscreenCanvas(width, height);
+          canvas.getContext('2d').drawImage(bitmap, 0, 0, width, height);
+          const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.82 });
+          const natural = { width: bitmap.width, height: bitmap.height };
+          bitmap.close();
+          // Mirrors `Response::new([w u32 LE][h u32 LE][jpeg])`.
+          const payload = new Uint8Array(8 + blob.size);
+          const header = new DataView(payload.buffer);
+          header.setUint32(0, natural.width, true);
+          header.setUint32(4, natural.height, true);
+          payload.set(new Uint8Array(await blob.arrayBuffer()), 8);
+          return payload.buffer;
+        }
+        case 'allow_folder':
+        case 'watch_folder':
+        case 'unwatch_folder':
+          return null;
+        default:
+          throw new Error(`mock: unhandled command ${command}`);
+      }
+    };
+
+    window.__TAURI__ = {
+      core: {
+        invoke,
+        // The real implementation returns an `asset:` URL; a blob URL keeps the
+        // same "no copy through IPC" behaviour that the app relies on.
+        convertFileSrc: (path) => {
+          const existing = blobUrls.get(path);
+          if (existing && !existing.startsWith('pending:')) return existing;
+          const file = files.get(path);
+          if (file) {
+            const url = URL.createObjectURL(file);
+            blobUrls.set(path, url);
+            return url;
+          }
+          blobUrls.set(path, `pending:${path}`);
+          return blobUrls.get(path);
+        },
+      },
+      event: {
+        listen: async (event, handler) => {
+          if (!listeners.has(event)) listeners.set(event, new Set());
+          listeners.get(event).add(handler);
+          return () => listeners.get(event)?.delete(handler);
+        },
+      },
+    };
+
+    // Resolve convertFileSrc() lazily: the app only reads it after a scan, and
+    // scanning is what registers the files.
+    window.__resolveAssetUrls = async () => {
+      for (const [path, value] of [...blobUrls]) {
+        if (!value.startsWith('pending:')) continue;
+        const file = await fileFor(path);
+        blobUrls.set(path, URL.createObjectURL(file));
+      }
+    };
+
+    window.__emitFolderChanged = async (path) => {
+      await window.__resolveAssetUrls();
+      for (const handler of listeners.get('library://changed') || []) {
+        handler({ event: 'library://changed', payload: path });
+      }
+    };
+
+    window.__resolveAssetUrls();
+  });
+}
+
+/** Rewrites the seeded folder into a native (path) source. */
+export async function convertToPathSource(page, { path = '/mock/travel', name = 'travel' } = {}) {
+  await page.evaluate(
+    async ({ path, name }) => {
+      const db = await new Promise((resolve, reject) => {
+        const request = indexedDB.open('shiguang-db');
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('sources', 'readwrite');
+        tx.objectStore('sources').put({ id: 'seed-dir', galleryId: 'default', kind: 'path', name, path, enabled: true });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    },
+    { path, name },
+  );
+}
+
+export async function runNativeSmoke(page, { log = console.log } = {}) {
+  const step = (name) => log(`▸ ${name}`);
+
+  step('native: boot with the mocked bridge');
+  await page.goto(page.__baseUrl, { waitUntil: 'load' });
+  await page.waitForTimeout(300);
+  assert.equal(await page.evaluate(() => Boolean(window.__TAURI__)), true, 'mock bridge must be installed');
+
+  step('native: folder picker + scan through Rust-shaped commands');
+  await seedGallery(page, { perFolder: 10 });
+  await convertToPathSource(page);
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('.photo-card.is-loaded', { timeout: 30000 });
+  await page.waitForTimeout(600);
+
+  assert.equal(await page.locator('.photo-card').count(), 11);
+  assert.match(await page.locator('#imageCount').textContent(), /1 个目录 · 11 张图片/);
+
+  const commands = await page.evaluate(() => window.__mockCalls.map((call) => call.command));
+  assert.ok(commands.includes('scan_folder'), 'scanning must go through scan_folder');
+  assert.ok(commands.includes('watch_folder'), 'native folders must be watched');
+  assert.ok(commands.includes('make_thumbnail'), 'thumbnails must be rendered natively');
+  assert.ok(
+    !commands.some((command) => command.startsWith('plugin:')),
+    'no permission/picker plugin calls are needed for an existing folder',
+  );
+
+  step('native: thumbnails decode the 8 byte header');
+  const cache = await thumbnailCacheInfo(page);
+  assert.ok(cache.count >= 11, 'native thumbnails must be cached like web ones');
+  assert.equal(cache.hasBytesField, true);
+  // The mock keeps the seeded aspect ratios (e.g. 900x600), proving the header
+  // was parsed instead of guessed from the JPEG bytes.
+  assert.ok(Object.keys(cache.naturalSizes).some((shape) => shape === '900x600'), JSON.stringify(cache.naturalSizes));
+  const firstCardRatio = await page.locator('.photo-card .image-shell').first().evaluate((node) => node.style.aspectRatio);
+  assert.match(firstCardRatio, /\d+ \/ \d+/);
+
+  step('native: lightbox streams originals through the asset URL');
+  await page.evaluate(() => window.__resolveAssetUrls());
+  await page.locator('.photo-card').first().click();
+  await page.waitForSelector('#lightbox[open]');
+  await page.waitForFunction(
+    () => {
+      const image = document.querySelector('#lightboxImage');
+      return image && image.complete && image.naturalWidth > 0;
+    },
+    null,
+    { timeout: 10000 },
+  );
+  const src = await page.locator('#lightboxImage').getAttribute('src');
+  assert.ok(src && src.length > 0);
+  assert.match(await page.locator('#lightboxCaption').textContent(), /travel\/.*\.jpg · \d+ KB/);
+
+  step('native: arrow keys keep working with asset URLs (no revocation)');
+  await page.keyboard.press('ArrowRight');
+  await page.waitForTimeout(400);
+  assert.equal(await page.locator('#lightbox').evaluate((node) => node.open), true);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+
+  step('native: folder change notification triggers a rescan');
+  const before = await page.evaluate(() => window.__mockCalls.length);
+  await page.evaluate(async () => {
+    // Add one more image to the OPFS folder, then let the watcher fire.
+    const root = await navigator.storage.getDirectory();
+    const folder = await root.getDirectoryHandle('travel');
+    const canvas = document.createElement('canvas');
+    canvas.width = 640;
+    canvas.height = 640;
+    const context = canvas.getContext('2d');
+    context.fillStyle = '#2f6f4f';
+    context.fillRect(0, 0, 640, 640);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.7));
+    const handle = await folder.getFileHandle('watched.jpg', { create: true });
+    const writable = await handle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+    await window.__emitFolderChanged('/mock/travel');
+  });
+  await page.waitForFunction(() => /12 张图片/.test(document.querySelector('#imageCount').textContent || ''), null, {
+    timeout: 15000,
+  });
+  const after = await page.evaluate(() => window.__mockCalls.length);
+  assert.ok(after > before, 'a watcher event must trigger a rescan');
+  log('  gallery picked up the new file without a manual refresh');
+}

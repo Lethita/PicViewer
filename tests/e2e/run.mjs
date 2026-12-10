@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import { chromium } from 'playwright';
 
+import { installNativeMock, runNativeSmoke } from './native-mock.mjs';
 import { runSmoke } from './smoke.mjs';
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -68,6 +69,19 @@ try {
   });
 
   await runSmoke(page);
+
+  // Second pass: the same app driven through the native (Tauri) bridge, which
+  // is mocked on top of OPFS (see native-mock.mjs).
+  const nativeContext = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+  const nativePage = await nativeContext.newPage();
+  nativePage.__baseUrl = baseUrl;
+  nativePage.on('pageerror', (error) => errors.push(`native pageerror: ${error.message}`));
+  nativePage.on('console', (message) => {
+    if (message.type() === 'error') errors.push(`native console: ${message.text()}`);
+  });
+  await installNativeMock(nativePage);
+  await runNativeSmoke(nativePage);
+  await nativeContext.close();
 
   console.log('\n=== console / page errors ===');
   if (errors.length) {

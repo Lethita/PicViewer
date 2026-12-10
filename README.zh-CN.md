@@ -27,13 +27,16 @@ Windows 用户也可以双击 `start.cmd`，它只依赖 Windows 自带的 Power
 ## 功能
 
 - 添加和移除多个本地目录，可按图库单独启用或停用
+- **桌面端使用原生目录访问**：通过系统选择框打开目录并以路径记忆，不再每次启动都弹授权，文件变化时自动重新索引
 - 创建、切换和删除多个独立图库
 - 递归发现 JPG、PNG、GIF、WebP、BMP、AVIF、SVG 图片
 - 随机瀑布流与滚动分批加载
 - 大图预览、缩放（可拖拽平移）、全屏及键盘切换
 - 使用 IndexedDB 记住目录授权句柄和缩略图；目录索引分片缓存，二次启动几乎立刻出图而不必全量重扫
-- 缩略图在 Worker 中生成，按实际列宽分档，并按字节预算自动淘汰
+- 缩略图在后台线程生成（桌面端为 Rust，浏览器端为 Web Worker），按实际列宽分档，并按字节预算自动淘汰
 - 支持中英文界面
+
+桌面端支持 Windows、macOS 和 Linux；浏览器版本依赖 File System Access API，需要 Chrome 或 Edge。
 
 ## 开发
 
@@ -44,7 +47,7 @@ pnpm install
 pnpm dev      # 先复制前端资源到 .tauri-dist，再启动 Tauri
 ```
 
-构建安装包使用 `pnpm build`（当前配置的 NSIS / MSI 目标仅支持 Windows）。
+构建安装包使用 `pnpm build`（打包目标随平台而定：Windows 为 NSIS/MSI，macOS 为 app/dmg，Linux 为 deb/appimage）。
 
 | 命令 | 说明 |
 | --- | --- |
@@ -55,6 +58,13 @@ pnpm dev      # 先复制前端资源到 .tauri-dist，再启动 Tauri
 | `pnpm test` | 单元测试（纯函数 + i18n 一致性） |
 | `pnpm test:e2e` | 浏览器端到端测试（Playwright，真实 IndexedDB + OPFS） |
 | `pnpm capture:screenshot` | 重新生成 `docs/screenshot.png` |
+| `pnpm icons` | 从 `icons/app-icon-1024.png` 重新生成图标集 |
+
+Rust 测试与静态检查：
+
+```bash
+cd src-tauri && cargo test && cargo clippy --all-targets -- -D warnings
+```
 
 目录结构：
 
@@ -63,14 +73,18 @@ index.html, styles.css     界面与主题
 app.js                     图库、扫描、缩略图、灯箱
 i18n.js                    中英文词典（由单元测试校验）
 shared.js                  纯函数工具（同时被单元测试引用）
+native.js                  Tauri 桥接（原生目录、缩略图、目录监听）
 scan-core.js               与 Worker 共用的目录遍历逻辑
-scan-worker.js             在 Worker 中扫描目录
-thumbnail-worker.js        在 Worker 中生成 WebP 缩略图
+scan-worker.js             在 Worker 中扫描目录（浏览器版）
+thumbnail-worker.js        在 Worker 中生成 WebP 缩略图（浏览器版）
 server.ps1, start.cmd      零依赖的 Windows 启动器
 scripts/                   跨平台开发服务器与 Tauri 资源复制脚本
 tests/                     单元测试 + Playwright 端到端测试
-src-tauri/                 Tauri 外壳
+src-tauri/src/library.rs   原生扫描、缩略图、目录监听
+src-tauri/src/watch.rs     去抖后的文件系统事件泵
 ```
+
+桌面端由 Rust 负责打开目录、扫描与缩略图；浏览器端回退到 File System Access API。端到端测试同时覆盖两条链路（原生桥接用 OPFS 做契约级 mock，见 `tests/e2e/native-mock.mjs`）。
 
 端到端测试需要一个可用的浏览器：优先使用本机安装的 Chrome，否则 `npx playwright install chromium` 后使用自带的 Chromium。
 
