@@ -10,9 +10,13 @@ A local masonry image browser built with Tauri. Create multiple galleries, link 
 
 Download stable builds from [GitHub Releases](https://github.com/Lethita/PicViewer/releases); the NSIS `.exe` installer is recommended. Pushing a `v*` tag that matches the app version makes GitHub Actions build and publish the installers automatically.
 
-To run directly from source, double-click `start.cmd` on Windows. It starts the local server and opens PicViewer without requiring Node.js, Python, or other dependencies. Close the command window to stop the server.
+To run from source without building the desktop app, any platform can start the bundled static server:
 
-To use another port:
+```bash
+pnpm start
+```
+
+Windows users can also double-click `start.cmd`, which does the same thing with PowerShell only — no Node.js, Python or other dependencies required. Close the command window to stop the server. To use another port:
 
 ```powershell
 .\start.cmd -Port 8080
@@ -22,30 +26,56 @@ If PicViewer is already running on the default port, the launcher opens the exis
 
 ## Features
 
-- Add and remove multiple local folders
-- Create and switch between independent galleries
+- Add and remove multiple local folders, enable or disable them per gallery
+- Create, switch and delete independent galleries
 - Recursively discover JPG, PNG, GIF, WebP, BMP, AVIF, and SVG images
 - Randomized masonry layout with incremental loading
-- Full-size preview, zoom, fullscreen mode, and keyboard navigation
-- Remember folder handles and thumbnail cache with IndexedDB
+- Full-size preview, zoom with drag-to-pan, fullscreen mode, and keyboard navigation
+- Remember folder handles and thumbnails with IndexedDB, plus a sharded folder index so the next start renders almost instantly instead of rescanning everything
+- Thumbnails are generated off-thread, sized to the actual column width, and kept within a byte budget
 - Chinese and English interface
 
 ## Development
 
-Node.js, pnpm, Rust, and the Windows WebView2 development environment are required:
+Node.js, pnpm, Rust and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform are required:
 
-```powershell
+```bash
 pnpm install
-pnpm dev
+pnpm dev      # copies the frontend to .tauri-dist and starts Tauri
 ```
 
-Build the installers with:
+Build the installers with `pnpm build` (the configured targets, NSIS and MSI, are Windows-only).
 
-```powershell
-pnpm build
+| Script | Description |
+| --- | --- |
+| `pnpm start` | Serve the web build in the browser |
+| `pnpm dev` | Run the Tauri desktop app |
+
+For UI iteration the browser path is the fastest loop: run `pnpm start` and reload the page after editing `app.js` / `styles.css`.
+| `pnpm build` | Build desktop installers |
+| `pnpm check` | Syntax check + frontend bundle |
+| `pnpm test` | Unit tests (pure helpers + i18n consistency) |
+| `pnpm test:e2e` | Browser end-to-end suite (Playwright, real IndexedDB + OPFS) |
+| `pnpm capture:screenshot` | Regenerate `docs/screenshot.png` |
+
+Layout:
+
 ```
+index.html, styles.css     UI shell and theme
+app.js                     gallery, scanning, thumbnails, lightbox
+i18n.js                    zh/en dictionary (checked by unit tests)
+shared.js                  pure helpers (also used by the tests)
+scan-core.js               directory traversal shared with the worker
+scan-worker.js             off-thread folder scanning
+thumbnail-worker.js        off-thread WebP thumbnail generation
+server.ps1, start.cmd      dependency-free Windows launcher
+scripts/                   cross-platform dev server and Tauri asset copy
+tests/                     unit tests + Playwright end-to-end suite
+src-tauri/                 Tauri shell
+```
+
+The e2e suite needs a browser: it uses a locally installed Chrome when one is found, otherwise `npx playwright install chromium` and it falls back to the bundled build.
 
 ## License
 
 Released under the [MIT License](./LICENSE).
-
