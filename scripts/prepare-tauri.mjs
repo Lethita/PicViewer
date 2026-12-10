@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const outputDirectory = join(projectRoot, '.tauri-dist');
-const entries = ['index.html', 'styles.css', 'app.js', 'shared.js', 'scan-core.js', 'scan-worker.js', 'thumbnail-worker.js', 'icons'];
+const entries = ['index.html', 'styles.css', 'app.js', 'native.js', 'shared.js', 'i18n.js', 'scan-core.js', 'scan-worker.js', 'thumbnail-worker.js', 'icons'];
 
 rmSync(outputDirectory, { recursive: true, force: true });
 mkdirSync(outputDirectory, { recursive: true });

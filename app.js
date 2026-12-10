@@ -11,6 +11,7 @@ import {
 } from './shared.js';
 import { scanHandle } from './scan-core.js';
 import { messages } from './i18n.js';
+import * as native from './native.js';
 
 const BATCH_SIZE = 20;
 const THUMBNAIL_CONCURRENCY = 3;
@@ -207,8 +208,9 @@ const saveGallery = (gallery) => dbPut('galleries', gallery);
 const removeGalleryRecord = (id) => dbDelete('galleries', id);
 
 /**
- * Reads stored sources and migrates the v1 `directories` store / missing
- * galleryId fields. Errors are surfaced instead of silently emptying the app.
+ * Reads stored sources and migrates older records: the v1 `directories` store,
+ * missing galleryId fields, and the schema before native folders existed.
+ * Errors are surfaced instead of silently emptying the app.
  */
 async function loadSources() {
   let sources = await dbAll('sources');
@@ -220,6 +222,7 @@ async function loadSources() {
         sources = legacy.map((item) => ({
           id: newId(),
           galleryId: 'default',
+          kind: 'handle',
           name: item.name,
           handle: item.handle,
           enabled: true,
@@ -228,11 +231,23 @@ async function loadSources() {
       }
     }
   }
-  const orphaned = sources.filter((source) => !source.galleryId);
-  if (orphaned.length) {
-    sources = sources.map((source) => (source.galleryId ? source : { ...source, galleryId: 'default' }));
-    await Promise.all(orphaned.map((source) => dbPut('sources', { ...source, galleryId: 'default' })));
+
+  // Older builds stored only a handle; native builds store an absolute path.
+  const outdated = sources.filter((source) => !source.galleryId || !source.kind);
+  if (outdated.length) {
+    sources = sources.map((source) => {
+      if (source.galleryId && source.kind) return source;
+      return {
+        ...source,
+        galleryId: source.galleryId || 'default',
+        kind: source.kind || (source.path ? 'path' : 'handle'),
+      };
+    });
+    await Promise.all(
+      outdated.map((source) => dbPut('sources', sources.find((entry) => entry.id === source.id))),
+    );
   }
+
   return sources;
 }
 
@@ -607,6 +622,11 @@ function workerScan(handle, onProgress) {
  * falls back to the same traversal on the main thread.
  */
 async function scanDirectory(directory, onProgress) {
+  if (directory.kind === 'path') {
+    const result = await native.scanFolder(directory.path);
+    onProgress?.(result.entries.length);
+    return result.entries;
+  }
   const worker = scanWorkerInstance();
   if (worker) {
     try {
@@ -627,6 +647,7 @@ function buildImages(directory, entries) {
       size: entry.size || 0,
       lastModified: entry.lastModified || 0,
       directoryId: directory.id,
+      absolutePath: entry.absolutePath,
       handle: entry.handle,
       file: entry.file,
     };
@@ -638,6 +659,8 @@ function buildImages(directory, entries) {
 const collectImages = (directories) => directories.flatMap((directory) => imageCache.get(directory.id) || []);
 
 async function permissionFor(directory) {
+  // Native (path) folders need no per-launch permission.
+  if (directory.kind === 'path') return true;
   if (!directory.handle) return false;
   if (typeof directory.handle.queryPermission !== 'function') return true;
   try {
@@ -655,6 +678,71 @@ async function requestPermissionFor(directory) {
   } catch {
     return false;
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* native folder watching                                                     */
+/* -------------------------------------------------------------------------- */
+
+/** folder path -> OS watcher is active */
+const watchedPaths = new Set();
+const pendingRescans = new Map();
+let nativeSubscriptions = [];
+
+/** Keeps the set of watched folders in sync with the active gallery. */
+async function syncWatchers() {
+  if (!native.available()) return;
+  const wanted = new Set(
+    state.directories
+      .filter((directory) => directory.kind === 'path' && directory.enabled !== false)
+      .map((directory) => directory.path),
+  );
+
+  for (const path of [...watchedPaths]) {
+    if (wanted.has(path)) continue;
+    watchedPaths.delete(path);
+    await native.unwatchFolder(path).catch(() => {});
+  }
+  for (const path of wanted) {
+    if (watchedPaths.has(path)) continue;
+    watchedPaths.add(path);
+    await native.watchFolder(path).catch(() => watchedPaths.delete(path));
+  }
+}
+
+/** Rescans one native folder after the OS reported a change. */
+async function rescanFolder(path) {
+  const directory = state.directories.find((entry) => entry.kind === 'path' && entry.path === path);
+  if (!directory || directory.enabled === false) return;
+  const scroll = window.scrollY;
+  try {
+    const entries = await scanDirectory(directory);
+    imageCache.set(directory.id, buildImages(directory, entries));
+    directory.count = imageCache.get(directory.id).length;
+    directory.scannedAt = Date.now();
+    writeCachedIndex(directory, entries);
+  } catch {
+    // The folder may be gone or locked; keep the current gallery.
+    return;
+  }
+  const next = collectImages(state.directories.filter((entry) => entry.enabled !== false));
+  if (!sameImageSet(next, state.images)) {
+    setImages(next);
+    restoreScroll(scroll);
+  }
+  renderShell();
+  renderDirectories();
+}
+
+function scheduleRescan(path) {
+  clearTimeout(pendingRescans.get(path));
+  pendingRescans.set(
+    path,
+    setTimeout(() => {
+      pendingRescans.delete(path);
+      rescanFolder(path);
+    }, 400),
+  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -734,6 +822,7 @@ async function loadGallery({ rescan = false } = {}) {
   renderShell();
   renderDirectories();
   renderMore();
+  syncWatchers();
 }
 
 async function switchGallery(id) {
@@ -1215,6 +1304,30 @@ async function loadPreview({ image, card, version, width }) {
     return;
   }
 
+  // 4. native folders render thumbnails in Rust
+  if (image.absolutePath) {
+    const extension = image.name.split('.').pop().toLowerCase();
+    const animated = extension === 'gif' || extension === 'svg';
+    const thumbnail = animated ? null : await native.thumbnail(image.absolutePath, width).catch(() => null);
+    if (!isLive(version, card)) return;
+    if (thumbnail) {
+      image.width = thumbnail.width;
+      image.height = thumbnail.height;
+      applyAspect(image, card);
+      const url = rememberObjectUrl(thumbKey, URL.createObjectURL(thumbnail.blob));
+      image.thumb = { key: thumbKey, url };
+      paintCard(image, card, version, url);
+      putThumbnail(thumbKey, thumbnail, width);
+      return;
+    }
+    // Animated GIF / SVG / unsupported formats keep the original so the
+    // webview can render (and animate) them itself.
+    const fallbackUrl = native.fileUrl(image.absolutePath);
+    image.thumb = { key: thumbKey, url: fallbackUrl };
+    paintCard(image, card, version, fallbackUrl);
+    return;
+  }
+
   const file = await fileFor(image).catch(() => null);
   if (!isLive(version, card)) return;
   if (!file) {
@@ -1302,6 +1415,14 @@ async function openLightbox(index) {
   if (previewUrl) elements.lightboxImage.src = previewUrl;
   if (!elements.lightbox.open) elements.lightbox.showModal();
 
+  if (image.absolutePath) {
+    // Native folder: the webview streams the original from disk, so there is
+    // no second in-memory copy of a potentially huge photo.
+    elements.lightboxImage.src = native.fileUrl(image.absolutePath);
+    applyZoom();
+    return;
+  }
+
   const file = await fileFor(image).catch(() => null);
   if (token !== lightboxToken) return;
   if (!file) {
@@ -1336,10 +1457,33 @@ function addSourceToGallery(handle) {
   return {
     id: newId(),
     galleryId: state.activeGallery,
+    kind: 'handle',
     name: handle.name,
     handle,
     enabled: true,
   };
+}
+
+/** Links an absolute folder path (native builds). */
+async function linkFolder(folder) {
+  if (state.directories.some((directory) => directory.kind === 'path' && directory.path === folder.path)) {
+    toast(t('directoryExists'));
+    return false;
+  }
+  const source = {
+    id: newId(),
+    galleryId: state.activeGallery,
+    kind: 'path',
+    name: folder.name,
+    path: folder.path,
+    enabled: true,
+  };
+  await saveSource(source);
+  state.directories.push(source);
+  directoryMap.set(source.id, source);
+  // Always granted, so originals can be streamed through the asset protocol.
+  await native.allowFolder(folder.path).catch(() => {});
+  return true;
 }
 
 /** Adds a folder to the active gallery unless it is already linked there. */
@@ -1363,6 +1507,15 @@ async function linkDirectory(handle) {
 }
 
 async function pickDirectory() {
+  if (native.available()) {
+    try {
+      const folder = await native.pickFolder();
+      if (folder && (await linkFolder(folder))) await loadGallery();
+    } catch {
+      toast(t('dirReadFailed'));
+    }
+    return;
+  }
   if (!window.showDirectoryPicker) {
     toast(t('dirUnsupported'));
     return;
@@ -1376,8 +1529,11 @@ async function pickDirectory() {
 }
 
 async function reconnectDirectories() {
-  const pending = state.directories.filter((directory) => directory.enabled !== false);
-  if (!pending.length) return;
+  const pending = state.directories.filter((directory) => directory.enabled !== false && directory.kind !== 'path');
+  if (!pending.length) {
+    await loadGallery();
+    return;
+  }
   let granted = 0;
   for (const directory of pending) {
     if (await requestPermissionFor(directory)) {
@@ -1615,6 +1771,8 @@ window.addEventListener('resize', () => {
 });
 
 window.addEventListener('beforeunload', () => {
+  nativeSubscriptions.forEach((unsubscribe) => unsubscribe());
+  nativeSubscriptions = [];
   revokeObjectUrls();
   if (state.lightboxUrl) URL.revokeObjectURL(state.lightboxUrl);
 });
@@ -1662,6 +1820,15 @@ window.addEventListener('drop', async (event) => {
 async function init() {
   // Ask once so the browser does not evict folder handles and thumbnails.
   navigator.storage?.persist?.().catch(() => {});
+
+  if (native.available()) {
+    nativeSubscriptions = [
+      native.onFolderChanged(scheduleRescan),
+      native.onScanProgress(({ found }) => {
+        if (state.loading) elements.imageCount.textContent = t('indexing')(found);
+      }),
+    ];
+  }
 
   try {
     state.galleries = await loadGalleries();

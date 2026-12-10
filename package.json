@@ -10,10 +10,11 @@
     "build": "tauri build",
     "tauri": "tauri",
     "prepare:tauri": "node scripts/prepare-tauri.mjs",
-    "check": "node --check app.js && node --check shared.js && node --check i18n.js && node --check scan-core.js && node --check scan-worker.js && node --check thumbnail-worker.js && node scripts/prepare-tauri.mjs",
+    "check": "node --check app.js && node --check shared.js && node --check i18n.js && node --check native.js && node --check scan-core.js && node --check scan-worker.js && node --check thumbnail-worker.js && node scripts/prepare-tauri.mjs",
     "test": "node --test tests/",
     "test:e2e": "node tests/e2e/run.mjs",
-    "capture:screenshot": "node scripts/capture-screenshot.cjs"
+    "capture:screenshot": "node scripts/capture-screenshot.cjs",
+    "icons": "tauri icon icons/app-icon-1024.png -o src-tauri/icons"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.0.0",
