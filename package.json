@@ -1,14 +1,22 @@
 {
   "name": "picviewer",
   "private": true,
+  "type": "module",
   "packageManager": "pnpm@11.19.0",
   "version": "0.0.1",
   "scripts": {
+    "start": "node scripts/serve.mjs --open",
     "dev": "tauri dev",
     "build": "tauri build",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "prepare:tauri": "node scripts/prepare-tauri.mjs",
+    "check": "node --check app.js && node --check shared.js && node --check i18n.js && node --check scan-core.js && node --check scan-worker.js && node --check thumbnail-worker.js && node scripts/prepare-tauri.mjs",
+    "test": "node --test tests/",
+    "test:e2e": "node tests/e2e/run.mjs",
+    "capture:screenshot": "node scripts/capture-screenshot.cjs"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.0.0"
+    "@tauri-apps/cli": "^2.0.0",
+    "playwright": "^1.65.2"
   }
 }

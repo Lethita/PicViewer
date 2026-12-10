@@ -4,8 +4,8 @@
   "version": "0.0.1",
   "identifier": "com.lethita.picviewer",
   "build": {
-    "beforeDevCommand": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-tauri.ps1",
-    "beforeBuildCommand": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-tauri.ps1",
+    "beforeDevCommand": "node scripts/prepare-tauri.mjs",
+    "beforeBuildCommand": "node scripts/prepare-tauri.mjs",
     "frontendDist": "../.tauri-dist"
   },
   "app": {
@@ -15,11 +15,13 @@
         "width": 1280,
         "height": 800,
         "minWidth": 760,
-        "minHeight": 520
+        "minHeight": 520,
+        "backgroundColor": "#111114",
+        "dragDropEnabled": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self' blob:; connect-src 'self' blob:"
     }
   },
   "bundle": {

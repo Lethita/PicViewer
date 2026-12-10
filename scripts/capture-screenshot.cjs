@@ -1,8 +1,16 @@
 const { chromium } = require('playwright');
 const path = require('path');
 
+const candidates = [
+  process.env.CHROME_PATH,
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+].filter(Boolean);
+
 (async () => {
-  const browser = await chromium.launch({ headless: true, executablePath: 'C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe' });
+  const executablePath = candidates.find(candidate => require('fs').existsSync(candidate));
+  const browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
   await page.goto('http://127.0.0.1:4173/', { waitUntil: 'networkidle' });
   await page.evaluate(() => {

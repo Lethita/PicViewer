@@ -1,122 +1,1688 @@
-const IMAGE_TYPES = new Set(['jpg','jpeg','png','gif','webp','bmp','avif','svg']);
+import {
+  cacheKeyFor,
+  clamp,
+  columnCountFor,
+  planThumbnailEvictions,
+  sameImageSet,
+  shortestColumn,
+  shuffle,
+  thumbKeyFor,
+  thumbnailWidthFor,
+} from './shared.js';
+import { scanHandle } from './scan-core.js';
+import { messages } from './i18n.js';
+
 const BATCH_SIZE = 20;
-const THUMBNAIL_WIDTH = 720;
 const THUMBNAIL_CONCURRENCY = 3;
-const CACHE_LIMIT = 400;
-const messages={zh:{title:'PicViewer · 本地图片浏览',defaultGallery:'默认图库',newGallery:'新建图库',addDirectory:'添加目录',images:'图片',refresh:'刷新索引',manage:'管理目录',sources:'图片来源',directories:'关联目录',addAnother:'+ 添加另一个目录',permissionTip:'浏览器重新打开后，可能需要你再次授权目录访问。',drop:'放开以添加目录',privacy:'图片仍只保存在你的设备上',empty:'还没有关联图片目录',reconnect:'需要重新连接当前图库的目录',select:'选择目录',reconnectButton:'重新连接目录',needReconnect:'目录需要重新连接',none:'尚未添加图片',imageCount:(d,i)=>`${d} 个目录 · ${i} 张图片`,permission:'需要重新授权',photoCount:n=>`${n} 张图片`,reconnectShort:'重新连接',emptyDirectories:'还没有关联任何目录。'},en:{title:'PicViewer · Local Image Browser',defaultGallery:'Default Gallery',newGallery:'New Gallery',addDirectory:'Add folder',images:'Images',refresh:'Refresh index',manage:'Manage folders',sources:'Image sources',directories:'Folders',addAnother:'+ Add another folder',permissionTip:'You may need to grant folder access again after reopening the browser.',drop:'Drop to add folder',privacy:'Your images stay on this device',empty:'No image folders added',reconnect:'Reconnect this gallery’s folders',select:'Choose folder',reconnectButton:'Reconnect folders',needReconnect:'Folders need reconnecting',none:'No images added',imageCount:(d,i)=>`${d} folders · ${i} images`,permission:'Permission required',photoCount:n=>`${n} images`,reconnectShort:'Reconnect',emptyDirectories:'No folders linked yet.'}};
-const state = { locale:localStorage.getItem('locale')||'zh',galleries:[], activeGallery:localStorage.getItem('activeGallery')||'default', directories: [], images: [], shuffled: [], visible: 0, activeIndex: 0, urls: new Set(), loading: false, renderPending: false, lightboxUrl: null, renderVersion: 0, previewQueue: [], previewWorkers: 0, favorites:new Set(JSON.parse(localStorage.getItem('favorites')||'[]')), favoritesOnly:false, zoom:1 };
-const t=key=>messages[state.locale][key];
-const thumbnailWorker='Worker'in window&&'OffscreenCanvas'in window?new Worker('./thumbnail-worker.js'):null;
-const workerJobs=new Map();let workerId=0;
-if(thumbnailWorker)thumbnailWorker.onmessage=({data})=>{const job=workerJobs.get(data.id);if(!job)return;workerJobs.delete(data.id);data.error?job.reject(new Error(data.error)):job.resolve(data);};
+const THUMBNAIL_BYTES_LIMIT = 200 * 1024 * 1024;
+const THUMBNAIL_COUNT_LIMIT = 20000;
+const OBJECT_URL_LIMIT = 600;
+const DEFAULT_CARD_HEIGHT = 160;
+const INDEX_STALE_AFTER = 6 * 60 * 60 * 1000;
+const DB_NAME = 'shiguang-db';
+const DB_VERSION = 5;
+
+/* -------------------------------------------------------------------------- */
+/* i18n                                                                       */
+/* -------------------------------------------------------------------------- */
+
+/* -------------------------------------------------------------------------- */
+/* state                                                                      */
+/* -------------------------------------------------------------------------- */
+
+const state = {
+  locale: localStorage.getItem('locale') || 'zh',
+  galleries: [],
+  activeGallery: localStorage.getItem('activeGallery') || 'default',
+  directories: [],
+  images: [],
+  shuffled: [],
+  visible: 0,
+  activeIndex: 0,
+  loading: false,
+  renderPending: false,
+  renderVersion: 0,
+  previewQueue: [],
+  previewWorkers: 0,
+  pendingScroll: null,
+  lightboxUrl: null,
+  zoom: 1,
+  panX: 0,
+  panY: 0,
+  favorites: new Set(JSON.parse(localStorage.getItem('favorites') || '[]')),
+  favoritesOnly: false,
+};
+
+/** directoryId -> images[] (in-memory scan cache, avoids rescanning on gallery switch) */
+const imageCache = new Map();
+/** directoryId -> source record */
+const directoryMap = new Map();
+const workerJobs = new Map();
+let workerSeq = 0;
+let lightboxToken = 0;
+let thumbnailTrimRunning = false;
+let pendingDeleteGallery = null;
+let loadToken = 0;
+let lastFocusedCard = null;
+
+const t = (key) => messages[state.locale][key];
+const scrollKey = (galleryId) => `galleryScroll:${galleryId}`;
+
+function newId() {
+  return crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* DOM                                                                        */
+/* -------------------------------------------------------------------------- */
+
 const $ = (selector) => document.querySelector(selector);
-const elements = { view:$('#galleryView'), galleryEmpty:$('#galleryEmpty'), gallery:$('#gallery'), count:$('#imageCount'), shuffle:$('#shuffleButton'), dialog:$('#directoryDialog'), list:$('#directoryList'), lightbox:$('#lightbox'), lightboxImage:$('#lightboxImage'), lightboxCaption:$('#lightboxCaption'), loading:$('#loading'), toast:$('#toast') };
 
-function toast(message) { elements.toast.textContent=message; elements.toast.classList.add('show'); clearTimeout(toast.timer); toast.timer=setTimeout(()=>elements.toast.classList.remove('show'),2400); }
-function shuffle(items) { const copy=[...items]; for(let i=copy.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[copy[i],copy[j]]=[copy[j],copy[i]];} return copy; }
-function openDb() { return new Promise((resolve,reject)=>{ const request=indexedDB.open('shiguang-db',3); request.onupgradeneeded=()=>{const db=request.result;if(!db.objectStoreNames.contains('sources'))db.createObjectStore('sources',{keyPath:'id'});if(!db.objectStoreNames.contains('thumbnails'))db.createObjectStore('thumbnails');if(!db.objectStoreNames.contains('galleries'))db.createObjectStore('galleries',{keyPath:'id'});}; request.onsuccess=()=>resolve(request.result); request.onerror=()=>reject(request.error); }); }
-async function storeRequest(store,mode,action){const db=await openDb();return new Promise((resolve,reject)=>{const tx=db.transaction(store,mode);const req=action(tx.objectStore(store));req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});}
-async function savedDirectories(galleryId=state.activeGallery) { try { let current=await storeRequest('sources','readonly',s=>s.getAll());if(!current.length){const db=await openDb();if(db.objectStoreNames.contains('directories')){const legacy=await storeRequest('directories','readonly',s=>s.getAll());current=legacy.map(item=>({...item,id:crypto.randomUUID(),galleryId:'default',enabled:true}));await Promise.all(current.map(saveDirectory));}}const missing=current.filter(item=>!item.galleryId);if(missing.length)await Promise.all(missing.map(item=>saveDirectory({...item,galleryId:'default'})));return current.map(item=>item.galleryId?item:{...item,galleryId:'default'}).filter(item=>item.galleryId===galleryId); } catch { return []; } }
-async function saveDirectory(item) { return storeRequest('sources','readwrite',s=>s.put(item)); }
-async function forgetDirectory(id) { return storeRequest('sources','readwrite',s=>s.delete(id)); }
-async function loadGalleries(){let galleries=await storeRequest('galleries','readonly',s=>s.getAll());if(!galleries.length){galleries=[{id:'default',name:'默认图库',createdAt:Date.now()}];await storeRequest('galleries','readwrite',s=>s.put(galleries[0]));}return galleries;}
-async function saveGallery(item){return storeRequest('galleries','readwrite',s=>s.put(item));}
-async function getThumbnail(key){try{return await storeRequest('thumbnails','readonly',s=>s.get(key));}catch{return null}}
-async function putThumbnail(key,value){try{await storeRequest('thumbnails','readwrite',s=>s.put({...value,usedAt:Date.now()},key));if(Math.random()<.04)trimThumbnailCache();}catch{}}
-async function trimThumbnailCache(){try{const db=await openDb();const tx=db.transaction('thumbnails','readwrite'),store=tx.objectStore('thumbnails'),all=await new Promise((resolve,reject)=>{const request=store.getAll();request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error)}),keys=await new Promise((resolve,reject)=>{const request=store.getAllKeys();request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error)});if(all.length>CACHE_LIMIT)all.map((value,index)=>({value,key:keys[index]})).sort((a,b)=>a.value.usedAt-b.value.usedAt).slice(0,all.length-CACHE_LIMIT).forEach(item=>store.delete(item.key));}catch{}}
-function workerThumbnail(file){return new Promise((resolve,reject)=>{const id=++workerId;workerJobs.set(id,{resolve,reject});thumbnailWorker.postMessage({id,file,width:THUMBNAIL_WIDTH});});}
+const elements = {
+  addButton: $('#addButton'),
+  dialogAddButton: $('#dialogAddButton'),
+  galleryAddButton: $('#galleryAddButton'),
+  manageButton: $('#manageButton'),
+  refreshButton: $('#refreshButton'),
+  languageButton: $('#languageButton'),
+  galleryMenuButton: $('#galleryMenuButton'),
+  galleryMenu: $('#galleryMenu'),
+  galleryOptions: $('#galleryOptions'),
+  newGalleryButton: $('#newGalleryButton'),
+  currentGalleryName: $('#currentGalleryName'),
+  imageCount: $('#imageCount'),
+  favoriteFilter: $('#favoriteFilter'),
+  shuffleButton: $('#shuffleButton'),
+  galleryEmpty: $('#galleryEmpty'),
+  galleryEmptyText: $('#galleryEmptyText'),
+  gallery: $('#gallery'),
+  loading: $('#loading'),
+  directoryDialog: $('#directoryDialog'),
+  directoryList: $('#directoryList'),
+  lightbox: $('#lightbox'),
+  lightboxImage: $('#lightboxImage'),
+  lightboxCaption: $('#lightboxCaption'),
+  previousImage: $('#previousImage'),
+  nextImage: $('#nextImage'),
+  zoomIn: $('#zoomIn'),
+  zoomOut: $('#zoomOut'),
+  fullscreenImage: $('#fullscreenImage'),
+  favoriteImage: $('#favoriteImage'),
+  toast: $('#toast'),
+  galleryDialog: $('#galleryDialog'),
+  galleryForm: $('#galleryForm'),
+  galleryNameInput: $('#galleryNameInput'),
+};
 
-async function scanDirectory(handle, rootName=handle.name, rootId='', path='') {
-  const found=[],queue=[{handle,path}];
-  while(queue.length){const batch=queue.splice(0,6);const next=await Promise.all(batch.map(async node=>{const dirs=[];for await(const [name,entry] of node.handle.entries()){if(entry.kind==='directory')dirs.push({handle:entry,path:`${node.path}${name}/`});else if(IMAGE_TYPES.has(name.split('.').pop().toLowerCase())){found.push({name,path:`${rootName}/${node.path}${name}`,key:`${rootId}:${node.path}${name}`,handle:entry,directory:rootName});if(found.length%100===0)elements.count.textContent=`正在索引 · 已发现 ${found.length} 张图片`;}}return dirs;}));next.forEach(dirs=>queue.push(...dirs));}
-  return found;
-}
-async function addDirectory() {
-  if(!window.showDirectoryPicker){toast('当前浏览器不支持目录访问，请使用 Chrome 或 Edge');return;}
-  try { const handle=await window.showDirectoryPicker({mode:'read'}); const item={id:crypto.randomUUID(),galleryId:state.activeGallery,name:handle.name,handle,count:0,enabled:true}; await saveDirectory(item); state.directories.push(item); await loadAll(); }
-  catch(error){ if(error.name!=='AbortError') toast('无法读取该目录，请重试'); }
-}
-async function loadAll() {
-  state.loading=true; elements.loading.hidden=false; renderShell(); revokeUrls(); const images=[];
-  const results=await Promise.all(state.directories.map(async directory=>{ if(directory.enabled===false)return[];try {const permission=await directory.handle.queryPermission({mode:'read'});if(permission==='granted'){const found=directory.images??await scanDirectory(directory.handle,directory.name,directory.id);directory.images=found;directory.count=found.length;return found;}directory.count=null;}catch{directory.count=null;}return[];}));
-  results.forEach(found=>images.push(...found));
-  state.images=images; state.shuffled=shuffle(images); state.visible=0; state.loading=false; elements.loading.hidden=true; renderShell(); renderMore(); renderDirectories();
-}
-function revokeUrls(){state.renderVersion++;state.renderPending=false;state.previewQueue.length=0;state.urls.forEach(URL.revokeObjectURL);state.urls.clear();elements.gallery.innerHTML='';}
-function applyLocale(){document.documentElement.lang=state.locale==='zh'?'zh-CN':'en';document.title=t('title');document.querySelectorAll('[data-i18n]').forEach(node=>node.textContent=t(node.dataset.i18n));$('#languageButton').textContent=state.locale==='zh'?'EN':'中';$('#newGalleryButton').innerHTML=`<span>＋</span>${t('newGallery')}`;renderGalleryPicker();renderShell();renderDirectories();}
-function renderShell(){const has=state.directories.length>0,hasImages=state.images.length>0;elements.view.hidden=false;elements.galleryEmpty.hidden=state.loading||hasImages;$('#galleryEmptyText').textContent=has?t('reconnect'):t('empty');$('#galleryAddButton').textContent=has?t('reconnectButton'):t('select');elements.shuffle.disabled=!hasImages;$('#favoriteFilter').disabled=!hasImages;elements.count.textContent=hasImages?t('imageCount')(state.directories.length,state.images.length):has?t('needReconnect'):t('none');}
-async function reconnectDirectories(){const pending=state.directories.filter(directory=>directory.enabled!==false);if(!pending.length)return;const permissions=await Promise.all(pending.map(directory=>directory.handle.requestPermission({mode:'read'}).catch(()=> 'denied')));pending.forEach((directory,index)=>{if(permissions[index]==='granted')directory.images=null;});if(permissions.some(permission=>permission==='granted'))await loadAll();else toast('未获得目录读取权限');}
-function galleryName(gallery){return gallery.id==='default'?t('defaultGallery'):gallery.name}function renderGalleryPicker(){const active=state.galleries.find(gallery=>gallery.id===state.activeGallery);$('#currentGalleryName').textContent=active?galleryName(active):t('defaultGallery');$('#galleryOptions').innerHTML=state.galleries.map(gallery=>`<button class="gallery-option ${gallery.id===state.activeGallery?'active':''}" type="button" role="menuitem" data-gallery-id="${gallery.id}"><span>${escapeHtml(galleryName(gallery))}</span>${gallery.id===state.activeGallery?'<span class="check">✓</span>':''}</button>`).join('');$('#galleryOptions').querySelectorAll('.gallery-option').forEach(button=>button.onclick=()=>{closeGalleryMenu();switchGallery(button.dataset.galleryId);});}
-function closeGalleryMenu(){const menu=$('#galleryMenu');menu.hidden=true;$('#galleryMenuButton').setAttribute('aria-expanded','false');}
-async function switchGallery(id){sessionStorage.setItem(`galleryScroll:${state.activeGallery}`,String(scrollY));state.activeGallery=id;localStorage.setItem('activeGallery',id);state.directories=await savedDirectories(id);state.favoritesOnly=false;$('#favoriteFilter').classList.remove('active');await loadAll();renderGalleryPicker();requestAnimationFrame(()=>scrollTo(0,Number(sessionStorage.getItem(`galleryScroll:${id}`)||0)));}
-function renderMore(){
-  if(state.loading||state.renderPending||state.visible>=state.shuffled.length){elements.loading.hidden=state.visible>=state.shuffled.length&&!state.loading;return;}
-  state.renderPending=true;
-  const scheduledVersion=state.renderVersion;
-  const run=()=>{if(scheduledVersion!==state.renderVersion){state.renderPending=false;return;}const end=Math.min(state.visible+BATCH_SIZE,state.shuffled.length);const version=state.renderVersion;const columns=ensureGalleryColumns();const tasks=[];for(let i=state.visible;i<end;i++){const image=state.shuffled[i];const button=document.createElement('button');button.className='photo-card';button.type='button';button.dataset.index=i;button.dataset.estimatedHeight='160';button.setAttribute('aria-label',`查看 ${image.name}`);button.innerHTML=`<span class="image-shell"><img alt="${escapeHtml(image.name)}" decoding="async"><span class="load-mark" aria-hidden="true"></span></span><span class="photo-meta">${escapeHtml(image.name)}</span>`;button.addEventListener('click',()=>openLightbox(i));const shortest=columns.reduce((best,column)=>Number(column.dataset.height||0)<Number(best.dataset.height||0)?column:best,columns[0]);shortest.appendChild(button);shortest.dataset.height=String(Number(shortest.dataset.height||0)+160);tasks.push({image,button,version});}tasks.forEach(queuePreview);state.visible=end;state.renderPending=false;};
-  const finish=()=>{run();if(scheduledVersion!==state.renderVersion)return;elements.loading.hidden=state.visible>=state.shuffled.length;requestAnimationFrame(()=>{if(shouldLoadMore())renderMore();});};
-  if('requestIdleCallback' in window) requestIdleCallback(finish,{timeout:250}); else requestAnimationFrame(finish);
-}
-function galleryColumnCount(){const width=innerWidth;return width<=680?2:width<=980?3:width<=1300?4:5;}
-function shouldLoadMore(){if(state.loading||state.renderPending||state.visible>=state.shuffled.length)return false;const columns=[...elements.gallery.querySelectorAll('.gallery-column')];if(!columns.length)return true;const shortestBottom=Math.min(...columns.map(column=>column.getBoundingClientRect().bottom));return shortestBottom<innerHeight+1400;}
-function ensureGalleryColumns(){let columns=[...elements.gallery.querySelectorAll('.gallery-column')];const count=galleryColumnCount();if(columns.length===count)return columns;if(columns.length){const cards=[...elements.gallery.querySelectorAll('.photo-card')];elements.gallery.innerHTML='';columns=[];for(let i=0;i<count;i++){const column=document.createElement('div');column.className='gallery-column';column.dataset.height='0';elements.gallery.appendChild(column);columns.push(column);}cards.forEach((card,index)=>{const column=columns[index%count];column.appendChild(card);column.dataset.height=String(Number(column.dataset.height)+Number(card.dataset.estimatedHeight||160));});return columns;}for(let i=0;i<count;i++){const column=document.createElement('div');column.className='gallery-column';column.dataset.height='0';elements.gallery.appendChild(column);columns.push(column);}return columns;}
-function queuePreview(task){state.previewQueue.push(task);runPreviewQueue();}
-function runPreviewQueue(){while(state.previewWorkers<THUMBNAIL_CONCURRENCY&&state.previewQueue.length){const task=state.previewQueue.shift();state.previewWorkers++;loadPreview(task).finally(()=>{state.previewWorkers--;runPreviewQueue();});}}
-async function loadPreview({image,button,version}){
-  if(version!==state.renderVersion||!button.isConnected)return;
-  const file=await image.handle.getFile();let blob=file;
-  let width=0,height=0;
-  const extension=image.name.split('.').pop().toLowerCase();
+const supportsBitmap = typeof createImageBitmap === 'function';
+const thumbnailWorker = (() => {
+  if (!('Worker' in window) || !('OffscreenCanvas' in window)) return null;
   try {
-    if(!['gif','svg'].includes(extension)&&'createImageBitmap' in window){
-      const cacheKey=`${image.key}:${file.size}:${file.lastModified}`;const cached=await getThumbnail(cacheKey);if(cached){if(cached instanceof Blob)blob=cached;else{blob=cached.blob;width=cached.width;height=cached.height;}}else if(thumbnailWorker){const result=await workerThumbnail(file);blob=result.blob;width=result.width;height=result.height;putThumbnail(cacheKey,{blob,width,height});}else{const bitmap=await createImageBitmap(file,{resizeWidth:THUMBNAIL_WIDTH,resizeQuality:'high',imageOrientation:'from-image'});width=bitmap.width;height=bitmap.height;const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;canvas.getContext('2d').drawImage(bitmap,0,0);bitmap.close();blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/webp',.82));canvas.width=canvas.height=1;putThumbnail(cacheKey,{blob,width,height});}
-    }
-  } catch { blob=file; }
-  if(version!==state.renderVersion||!button.isConnected)return;
-  const shell=button.querySelector('.image-shell');
-  if(width&&height){shell.style.aspectRatio=`${width} / ${height}`;const column=button.parentElement;const estimated=Math.max(80,(button.clientWidth||THUMBNAIL_WIDTH)*height/width);column.dataset.height=String(Number(column.dataset.height||0)-Number(button.dataset.estimatedHeight||160)+estimated);button.dataset.estimatedHeight=String(estimated);}
-  const url=URL.createObjectURL(blob||image.file);state.urls.add(url);
-  const img=button.querySelector('img');
-  img.addEventListener('load',()=>button.classList.add('is-loaded'),{once:true});
-  img.addEventListener('error',()=>{state.urls.delete(url);URL.revokeObjectURL(url);button.remove();},{once:true});
-  img.src=url;
+    return new Worker('./thumbnail-worker.js');
+  } catch {
+    return null;
+  }
+})();
+
+if (thumbnailWorker) {
+  thumbnailWorker.onmessage = ({ data }) => {
+    const job = workerJobs.get(data.id);
+    if (!job) return;
+    workerJobs.delete(data.id);
+    if (data.error) job.reject(new Error(data.error));
+    else job.resolve(data);
+  };
 }
-function renderDirectories(){elements.list.innerHTML='';if(!state.directories.length){elements.list.innerHTML=`<p class="directory-detail">${t('emptyDirectories')}</p>`;return;}state.directories.forEach(directory=>{const row=document.createElement('div');row.className='directory-row';row.innerHTML=`<span class="folder-icon">▰</span><div><div class="directory-name">${escapeHtml(directory.name)}</div><div class="directory-detail">${directory.count===null?t('permission'):t('photoCount')(directory.count??0)}</div></div>${directory.count===null?`<button class="reconnect-button">${t('reconnectShort')}</button>`:`<button class="toggle-button ${directory.enabled===false?'off':''}" aria-label="Toggle">●</button>`}<button class="remove-button" aria-label="Remove ${escapeHtml(directory.name)}">×</button>`;const reconnect=row.querySelector('.reconnect-button');if(reconnect)reconnect.onclick=async()=>{if(await directory.handle.requestPermission({mode:'read'})==='granted'){directory.images=null;await loadAll();}};const toggle=row.querySelector('.toggle-button');if(toggle)toggle.onclick=async()=>{directory.enabled=directory.enabled===false;await saveDirectory({...directory,images:undefined});await loadAll();};row.querySelector('.remove-button').onclick=async()=>{await forgetDirectory(directory.id);state.directories=state.directories.filter(d=>d.id!==directory.id);await loadAll();};elements.list.appendChild(row);});}
-function reshuffle(scroll=true){const source=state.favoritesOnly?state.images.filter(image=>state.favorites.has(image.key)):state.images;state.shuffled=shuffle(source);state.visible=0;revokeUrls();renderMore();if(scroll)window.scrollTo({top:0,behavior:'smooth'});if(state.favoritesOnly&&!source.length)toast('还没有收藏图片');else if(scroll)toast('已经换了一批');}
-async function openLightbox(index){state.activeIndex=index;const item=state.shuffled[index];const file=await item.handle.getFile();if(state.lightboxUrl)URL.revokeObjectURL(state.lightboxUrl);state.lightboxUrl=URL.createObjectURL(file);elements.lightboxImage.src=state.lightboxUrl;elements.lightboxImage.alt=item.name;elements.lightboxCaption.textContent=`${item.path} · ${Math.round(file.size/1024)} KB · ${new Date(file.lastModified).toLocaleDateString()}`;state.zoom=1;elements.lightboxImage.style.setProperty('--zoom',1);$('#favoriteImage').classList.toggle('active',state.favorites.has(item.key));if(!elements.lightbox.open)elements.lightbox.showModal();}
-function moveLightbox(step){if(!state.shuffled.length)return;openLightbox((state.activeIndex+step+state.shuffled.length)%state.shuffled.length);}
-function escapeHtml(value){return value.replace(/[&<>'"]/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char]));}
 
-$('#addButton').onclick=$('#dialogAddButton').onclick=addDirectory;
-$('#galleryAddButton').onclick=()=>state.directories.length?reconnectDirectories():addDirectory();
-$('#manageButton').onclick=()=>elements.dialog.showModal();
-$('#languageButton').onclick=()=>{state.locale=state.locale==='zh'?'en':'zh';localStorage.setItem('locale',state.locale);applyLocale();};
-$('#galleryMenuButton').onclick=event=>{event.stopPropagation();const menu=$('#galleryMenu');menu.hidden=!menu.hidden;$('#galleryMenuButton').setAttribute('aria-expanded',String(!menu.hidden));};
-$('#newGalleryButton').onclick=async()=>{closeGalleryMenu();const name=prompt('新图库名称');if(!name?.trim())return;const gallery={id:crypto.randomUUID(),name:name.trim().slice(0,40),createdAt:Date.now()};await saveGallery(gallery);state.galleries.push(gallery);renderGalleryPicker();await switchGallery(gallery.id);toast(`已创建“${gallery.name}”`);};
-document.addEventListener('click',event=>{if(!event.target.closest('.gallery-switcher'))closeGalleryMenu();});
-document.addEventListener('keydown',event=>{if(event.key==='Escape')closeGalleryMenu();});
-elements.shuffle.onclick=reshuffle;
-$('#favoriteFilter').onclick=()=>{state.favoritesOnly=!state.favoritesOnly;$('#favoriteFilter').classList.toggle('active',state.favoritesOnly);reshuffle();};
-$('#favoriteImage').onclick=()=>{const key=state.shuffled[state.activeIndex]?.key;if(!key)return;if(state.favorites.has(key))state.favorites.delete(key);else state.favorites.add(key);localStorage.setItem('favorites',JSON.stringify([...state.favorites]));$('#favoriteImage').classList.toggle('active',state.favorites.has(key));};
-$('#refreshButton').onclick=async()=>{state.directories.forEach(directory=>directory.images=null);await loadAll();toast('目录索引已刷新');};
-$('#zoomIn').onclick=()=>{state.zoom=Math.min(4,state.zoom+.25);elements.lightboxImage.style.setProperty('--zoom',state.zoom)};
-$('#zoomOut').onclick=()=>{state.zoom=Math.max(.5,state.zoom-.25);elements.lightboxImage.style.setProperty('--zoom',state.zoom)};
-$('#fullscreenImage').onclick=()=>document.fullscreenElement?document.exitFullscreen():elements.lightbox.requestFullscreen();
-$('#previousImage').onclick=()=>moveLightbox(-1); $('#nextImage').onclick=()=>moveLightbox(1);
-document.querySelectorAll('[data-close]').forEach(button=>button.onclick=()=>document.getElementById(button.dataset.close).close());
-elements.lightbox.addEventListener('click',event=>{if(event.target===elements.lightbox||event.target===elements.lightbox.querySelector('figure'))elements.lightbox.close();});
-elements.dialog.addEventListener('click',event=>{if(event.target===elements.dialog)elements.dialog.close();});
-document.addEventListener('keydown',event=>{if(!elements.lightbox.open)return;if(event.key==='ArrowLeft')moveLightbox(-1);if(event.key==='ArrowRight')moveLightbox(1);});
-const loadObserver=new IntersectionObserver(entries=>{if(entries[0].isIntersecting)renderMore();},{rootMargin:'1200px 0px'});
+/* -------------------------------------------------------------------------- */
+/* IndexedDB                                                                  */
+/* -------------------------------------------------------------------------- */
+
+let dbPromise = null;
+
+function openDb() {
+  if (!dbPromise) {
+    dbPromise = new Promise((resolve, reject) => {
+      const request = indexedDB.open(DB_NAME, DB_VERSION);
+      request.onupgradeneeded = (event) => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains('sources')) db.createObjectStore('sources', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('galleries')) db.createObjectStore('galleries', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('index')) db.createObjectStore('index');
+        const hasThumbnails = db.objectStoreNames.contains('thumbnails');
+        const thumbnails = hasThumbnails ? request.transaction.objectStore('thumbnails') : db.createObjectStore('thumbnails');
+        if (!thumbnails.indexNames.contains('usedAt')) thumbnails.createIndex('usedAt', 'usedAt');
+        // v5 buckets thumbnails by pixel width; v4 entries would never be hit again.
+        if (hasThumbnails && event.oldVersion < 5) thumbnails.clear();
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+      request.onblocked = () => reject(new Error('IndexedDB upgrade blocked by another tab'));
+    }).catch((error) => {
+      dbPromise = null;
+      throw error;
+    });
+  }
+  return dbPromise;
+}
+
+async function dbRun(storeName, mode, action) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, mode);
+    let request;
+    try {
+      request = action(tx.objectStore(storeName));
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    if (request) {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    }
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+  });
+}
+
+const dbGet = (store, key) => dbRun(store, 'readonly', (objectStore) => objectStore.get(key));
+const dbGetRange = (store, range) => dbRun(store, 'readonly', (objectStore) => objectStore.getAll(range));
+const dbPut = (store, value, key) =>
+  key === undefined
+    ? dbRun(store, 'readwrite', (objectStore) => objectStore.put(value))
+    : dbRun(store, 'readwrite', (objectStore) => objectStore.put(value, key));
+const dbDelete = (store, key) => dbRun(store, 'readwrite', (objectStore) => objectStore.delete(key));
+const dbAll = (store) => dbRun(store, 'readonly', (objectStore) => objectStore.getAll());
+
+async function loadGalleries() {
+  let galleries = await dbAll('galleries');
+  if (!galleries.length) {
+    galleries = [{ id: 'default', name: '默认图库', createdAt: Date.now() }];
+    await dbPut('galleries', galleries[0]);
+  }
+  return galleries.sort((left, right) => (left.createdAt || 0) - (right.createdAt || 0));
+}
+
+const saveGallery = (gallery) => dbPut('galleries', gallery);
+const removeGalleryRecord = (id) => dbDelete('galleries', id);
+
+/**
+ * Reads stored sources and migrates the v1 `directories` store / missing
+ * galleryId fields. Errors are surfaced instead of silently emptying the app.
+ */
+async function loadSources() {
+  let sources = await dbAll('sources');
+  if (!sources.length) {
+    const db = await openDb();
+    if (db.objectStoreNames.contains('directories')) {
+      const legacy = await dbAll('directories');
+      if (legacy.length) {
+        sources = legacy.map((item) => ({
+          id: newId(),
+          galleryId: 'default',
+          name: item.name,
+          handle: item.handle,
+          enabled: true,
+        }));
+        await Promise.all(sources.map((source) => dbPut('sources', source)));
+      }
+    }
+  }
+  const orphaned = sources.filter((source) => !source.galleryId);
+  if (orphaned.length) {
+    sources = sources.map((source) => (source.galleryId ? source : { ...source, galleryId: 'default' }));
+    await Promise.all(orphaned.map((source) => dbPut('sources', { ...source, galleryId: 'default' })));
+  }
+  return sources;
+}
+
+async function sourcesFor(galleryId) {
+  const sources = await loadSources();
+  return sources.filter((source) => source.galleryId === galleryId);
+}
+
+const saveSource = (source) => dbPut('sources', source);
+const removeSource = (id) => dbDelete('sources', id);
+
+/** Drops favorites that point at folders which no longer exist. */
+function pruneFavorites(directoryIds) {
+  if (!directoryIds.length) return;
+  const prefixes = directoryIds.map((id) => `${id}:`);
+  let changed = false;
+  for (const key of [...state.favorites]) {
+    if (prefixes.some((prefix) => key.startsWith(prefix))) {
+      state.favorites.delete(key);
+      changed = true;
+    }
+  }
+  if (changed) localStorage.setItem('favorites', JSON.stringify([...state.favorites]));
+}
+
+/* ---- thumbnails ---------------------------------------------------------- */
+
+/** In-memory estimate of the thumbnail cache, refreshed by every trim pass. */
+const thumbnailStats = { bytes: 0, count: 0 };
+
+function getThumbnail(thumbKey) {
+  return dbGet('thumbnails', thumbKey).catch(() => null);
+}
+
+async function putThumbnail(thumbKey, thumbnail, width) {
+  try {
+    const bytes = thumbnail.blob.size;
+    await dbPut(
+      'thumbnails',
+      { blob: thumbnail.blob, width: thumbnail.width, height: thumbnail.height, tier: width, bytes, usedAt: Date.now() },
+      thumbKey,
+    );
+    thumbnailStats.bytes += bytes;
+    thumbnailStats.count += 1;
+    if (thumbnailStats.bytes > THUMBNAIL_BYTES_LIMIT || thumbnailStats.count > THUMBNAIL_COUNT_LIMIT) {
+      trimThumbnailCache();
+    }
+  } catch {
+    /* cache writes are best effort */
+  }
+}
+
+/**
+ * Evicts least-recently-used thumbnails until the cache fits both a byte and a
+ * record budget. A byte budget keeps the cache useful for mixed galleries
+ * (a few hundred 720px photos already cost tens of megabytes).
+ */
+async function trimThumbnailCache() {
+  if (thumbnailTrimRunning) return;
+  thumbnailTrimRunning = true;
+  try {
+    const db = await openDb();
+    const records = await new Promise((resolve, reject) => {
+      const tx = db.transaction('thumbnails', 'readonly');
+      const found = [];
+      const request = tx.objectStore('thumbnails').index('usedAt').openCursor();
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return;
+        found.push({ key: cursor.primaryKey, bytes: cursor.value?.bytes ?? cursor.value?.blob?.size ?? 0 });
+        cursor.continue();
+      };
+      tx.oncomplete = () => resolve(found);
+      tx.onerror = () => reject(tx.error);
+    });
+
+    let bytes = 0;
+    for (const record of records) bytes += record.bytes;
+    const { doomed, bytes: keptBytes, count: keptCount } = planThumbnailEvictions(records, {
+      bytesLimit: THUMBNAIL_BYTES_LIMIT,
+      countLimit: THUMBNAIL_COUNT_LIMIT,
+    });
+
+    if (doomed.length) {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('thumbnails', 'readwrite');
+        const store = tx.objectStore('thumbnails');
+        doomed.forEach((key) => store.delete(key));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    thumbnailStats.bytes = keptBytes;
+    thumbnailStats.count = keptCount;
+  } catch {
+    /* trimming is best effort */
+  } finally {
+    thumbnailTrimRunning = false;
+  }
+}
+
+/* ---- scan index ---------------------------------------------------------- */
+
+// The index is sharded so a 20k image folder never becomes one multi-megabyte
+// IndexedDB value that has to be cloned in a single hit on startup.
+const INDEX_VERSION = 2;
+const INDEX_CHUNK_SIZE = 1000;
+
+const indexChunkKey = (directoryId, chunk) => `${directoryId}#${String(chunk).padStart(4, '0')}`;
+const indexMetaKey = (directoryId) => `${directoryId}#meta`;
+const indexRange = (directoryId) => IDBKeyRange.bound(`${directoryId}#0000`, `${directoryId}#9999`);
+
+async function readCachedIndex(directory) {
+  try {
+    const [meta, chunkRecords] = await Promise.all([
+      dbGet('index', indexMetaKey(directory.id)),
+      dbGetRange('index', indexRange(directory.id)),
+    ]);
+    if (!meta || meta.version !== INDEX_VERSION || !Array.isArray(chunkRecords) || !chunkRecords.length) {
+      // Drop a v1 monolithic record left behind by older builds.
+      dbDelete('index', directory.id).catch(() => {});
+      return null;
+    }
+    const entries = chunkRecords.flatMap((record) => record?.entries || []);
+    directory.scannedAt = meta.scannedAt || 0;
+    return buildImages(directory, entries);
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedIndex(directory, entries) {
+  const records = entries.map(({ name, relativePath, size, lastModified }) => ({ name, relativePath, size, lastModified }));
+  const chunks = [];
+  for (let start = 0; start < records.length; start += INDEX_CHUNK_SIZE) {
+    chunks.push(records.slice(start, start + INDEX_CHUNK_SIZE));
+  }
+  const scannedAt = Date.now();
+
+  return (async () => {
+    try {
+      const db = await openDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('index', 'readwrite');
+        const store = tx.objectStore('index');
+        const cursorRequest = store.openKeyCursor(indexRange(directory.id));
+        cursorRequest.onsuccess = () => {
+          const cursor = cursorRequest.result;
+          if (!cursor) return;
+          store.delete(cursor.primaryKey);
+          cursor.continue();
+        };
+        chunks.forEach((chunk, index) => {
+          store.put({ scannedAt, directoryId: directory.id, version: INDEX_VERSION, entries: chunk }, indexChunkKey(directory.id, index));
+        });
+        store.put({ scannedAt, directoryId: directory.id, version: INDEX_VERSION, chunkCount: chunks.length, total: records.length }, indexMetaKey(directory.id));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch {
+      /* the index is a cache: a failed write only costs a rescan next time */
+    }
+  })();
+}
+
+async function removeCachedIndex(directoryId) {
+  try {
+    const db = await openDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(['index', 'thumbnails'], 'readwrite');
+      const index = tx.objectStore('index');
+      index.delete(indexRange(directoryId));
+      index.delete(indexMetaKey(directoryId));
+      index.delete(directoryId);
+      // Thumbnail keys are `${directoryId}:<path>:<size>:<mtime>@<tier>` and a
+      // directory id never contains ":", so a prefix range is exact.
+      tx.objectStore('thumbnails').delete(IDBKeyRange.bound(`${directoryId}:`, `${directoryId};`));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    /* best effort */
+  }
+  dropObjectUrlsFor(directoryId);
+  // The byte estimate is now too high; the next trim pass recomputes it.
+}
+
+/* -------------------------------------------------------------------------- */
+/* object URLs (LRU, bounded)                                                 */
+/* -------------------------------------------------------------------------- */
+
+const objectUrls = new Map();
+
+function objectUrlFor(cacheKey) {
+  const url = objectUrls.get(cacheKey);
+  if (!url) return null;
+  objectUrls.delete(cacheKey);
+  objectUrls.set(cacheKey, url);
+  return url;
+}
+
+function rememberObjectUrl(cacheKey, url) {
+  const existing = objectUrls.get(cacheKey);
+  if (existing) {
+    URL.revokeObjectURL(url);
+    return existing;
+  }
+  objectUrls.set(cacheKey, url);
+  while (objectUrls.size > OBJECT_URL_LIMIT) {
+    const [oldestKey, oldestUrl] = objectUrls.entries().next().value;
+    objectUrls.delete(oldestKey);
+    URL.revokeObjectURL(oldestUrl);
+  }
+  return url;
+}
+
+function revokeObjectUrls() {
+  objectUrls.forEach((url) => URL.revokeObjectURL(url));
+  objectUrls.clear();
+}
+
+/** Revokes the decoded thumbnails belonging to one directory. */
+function dropObjectUrlsFor(directoryId) {
+  const prefix = `${directoryId}:`;
+  for (const [key, url] of [...objectUrls]) {
+    if (!key.startsWith(prefix)) continue;
+    objectUrls.delete(key);
+    URL.revokeObjectURL(url);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* files & thumbnails                                                         */
+/* -------------------------------------------------------------------------- */
+
+/** Caches resolved subdirectory handles for worker scans (no handles there). */
+const subdirectoryHandles = new Map();
+
+async function resolveFileHandle(directoryId, rootHandle, relativePath) {
+  const parts = relativePath.split('/').filter(Boolean);
+  const fileName = parts.pop();
+  let directory = rootHandle;
+  let prefix = '';
+  for (const part of parts) {
+    prefix += `${part}/`;
+    const cacheKey = `${directoryId}:${prefix}`;
+    const cached = subdirectoryHandles.get(cacheKey);
+    if (cached) {
+      directory = cached;
+      continue;
+    }
+    directory = await directory.getDirectoryHandle(part);
+    subdirectoryHandles.set(cacheKey, directory);
+  }
+  return directory.getFileHandle(fileName);
+}
+
+async function fileFor(image) {
+  if (image.file) return image.file;
+  if (!image.handle) {
+    const directory = directoryMap.get(image.directoryId);
+    if (!directory?.handle) throw new Error('missing directory handle');
+    image.handle = await resolveFileHandle(image.directoryId, directory.handle, image.relativePath);
+  }
+  const file = await image.handle.getFile();
+  image.file = file;
+  if (image.size && (file.size !== image.size || file.lastModified !== image.lastModified)) {
+    image.size = file.size;
+    image.lastModified = file.lastModified;
+    image.cacheKey = cacheKeyFor(image);
+  }
+  return file;
+}
+
+function workerThumbnail(file, width) {
+  return new Promise((resolve, reject) => {
+    const id = ++workerSeq;
+    workerJobs.set(id, { resolve, reject });
+    thumbnailWorker.postMessage({ id, file, width });
+  });
+}
+
+async function makeThumbnail(file, width) {
+  if (thumbnailWorker) {
+    const result = await workerThumbnail(file, width);
+    return { blob: result.blob, width: result.width, height: result.height };
+  }
+  if (!supportsBitmap) return null;
+  const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  const widthScale = Math.min(1, width / bitmap.width);
+  const outputWidth = Math.max(1, Math.round(bitmap.width * widthScale));
+  const outputHeight = Math.max(1, Math.round(bitmap.height * widthScale));
+  const natural = { width: bitmap.width, height: bitmap.height };
+  const canvas = document.createElement('canvas');
+  canvas.width = outputWidth;
+  canvas.height = outputHeight;
+  const context = canvas.getContext('2d');
+  context.imageSmoothingQuality = 'high';
+  context.drawImage(bitmap, 0, 0, outputWidth, outputHeight);
+  bitmap.close();
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', 0.82));
+  canvas.width = 1;
+  canvas.height = 1;
+  return blob ? { blob, ...natural } : null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* scanning                                                                   */
+/* -------------------------------------------------------------------------- */
+
+let scanWorker = null;
+let scanWorkerBroken = false;
+let scanSeq = 0;
+const scanJobs = new Map();
+
+function scanWorkerInstance() {
+  if (scanWorkerBroken || !('Worker' in window)) return null;
+  if (scanWorker) return scanWorker;
+  try {
+    scanWorker = new Worker('./scan-worker.js', { type: 'module' });
+  } catch {
+    scanWorkerBroken = true;
+    return null;
+  }
+
+  scanWorker.onmessage = ({ data }) => {
+    const job = scanJobs.get(data.id);
+    if (!job) return;
+    if (data.type === 'progress') {
+      job.onProgress?.(data.found);
+      return;
+    }
+    scanJobs.delete(data.id);
+    if (data.type === 'error') job.reject(new Error(data.message));
+    else job.resolve(data.entries);
+  };
+
+  scanWorker.onerror = () => {
+    // Module workers are not guaranteed on every webview / custom protocol.
+    scanWorkerBroken = true;
+    subdirectoryHandles.clear();
+    try {
+      scanWorker?.terminate();
+    } catch {
+      /* already gone */
+    }
+    scanWorker = null;
+    const jobs = [...scanJobs.values()];
+    scanJobs.clear();
+    jobs.forEach((job) => job.reject(new Error('scan worker failed')));
+  };
+
+  return scanWorker;
+}
+
+function workerScan(handle, onProgress) {
+  return new Promise((resolve, reject) => {
+    const id = ++scanSeq;
+    scanJobs.set(id, { resolve, reject, onProgress });
+    try {
+      scanWorker.postMessage({ id, handle });
+    } catch (error) {
+      scanJobs.delete(id);
+      reject(error);
+    }
+  });
+}
+
+/**
+ * Scans in a worker when possible (the UI stays responsive on huge folders) and
+ * falls back to the same traversal on the main thread.
+ */
+async function scanDirectory(directory, onProgress) {
+  const worker = scanWorkerInstance();
+  if (worker) {
+    try {
+      return await workerScan(directory.handle, onProgress);
+    } catch {
+      /* fall through to the in-thread scanner */
+    }
+  }
+  return scanHandle(directory.handle, { onProgress });
+}
+function buildImages(directory, entries) {
+  return entries.map((entry) => {
+    const image = {
+      key: `${directory.id}:${entry.relativePath}`,
+      name: entry.name,
+      relativePath: entry.relativePath,
+      path: `${directory.name}/${entry.relativePath}`,
+      size: entry.size || 0,
+      lastModified: entry.lastModified || 0,
+      directoryId: directory.id,
+      handle: entry.handle,
+      file: entry.file,
+    };
+    image.cacheKey = cacheKeyFor(image);
+    return image;
+  });
+}
+
+const collectImages = (directories) => directories.flatMap((directory) => imageCache.get(directory.id) || []);
+
+async function permissionFor(directory) {
+  if (!directory.handle) return false;
+  if (typeof directory.handle.queryPermission !== 'function') return true;
+  try {
+    return (await directory.handle.queryPermission({ mode: 'read' })) === 'granted';
+  } catch {
+    return false;
+  }
+}
+
+async function requestPermissionFor(directory) {
+  if (await permissionFor(directory)) return true;
+  if (typeof directory.handle?.requestPermission !== 'function') return false;
+  try {
+    return (await directory.handle.requestPermission({ mode: 'read' })) === 'granted';
+  } catch {
+    return false;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* gallery loading                                                            */
+/* -------------------------------------------------------------------------- */
+
+function setImages(images) {
+  state.images = images;
+  state.shuffled = state.favoritesOnly ? images.filter((image) => state.favorites.has(image.key)) : shuffle(images);
+  state.visible = 0;
+  state.renderVersion += 1;
+  state.renderPending = false;
+  state.previewQueue.length = 0;
+  elements.gallery.replaceChildren();
+  elements.loading.hidden = state.shuffled.length === 0;
+  renderMore();
+}
+
+function showLoading(visible) {
+  elements.loading.hidden = !visible;
+}
+
+/**
+ * Renders the gallery in two phases: cached index first (instant), then a
+ * scan for folders that are new, stale or explicitly refreshed.
+ */
+async function loadGallery({ rescan = false } = {}) {
+  const token = (loadToken += 1);
+  const activeDirectories = state.directories.filter((directory) => directory.enabled !== false);
+  state.loading = true;
+  showLoading(activeDirectories.length > 0);
+  renderShell();
+
+  const cachedImages = [];
+  const toScan = [];
+
+  for (const directory of activeDirectories) {
+    const permitted = await permissionFor(directory);
+    directory.permitted = permitted;
+    if (!permitted) {
+      directory.count = null;
+      continue;
+    }
+    const cached = rescan ? null : imageCache.get(directory.id) || (await readCachedIndex(directory));
+    if (cached) {
+      imageCache.set(directory.id, cached);
+      directory.count = cached.length;
+      cachedImages.push(...cached);
+    }
+    const stale = Date.now() - (directory.scannedAt || 0) > INDEX_STALE_AFTER;
+    if (!cached || rescan || stale) toScan.push(directory);
+  }
+
+  if (!sameImageSet(cachedImages, state.images)) setImages(cachedImages);
+  renderShell();
+  renderDirectories();
+
+  if (toScan.length) {
+    showLoading(true);
+    for (const directory of toScan) {
+      const entries = await scanDirectory(directory, (found) => {
+        if (token === loadToken) elements.imageCount.textContent = t('indexing')(found);
+      });
+      if (token !== loadToken) return;
+      imageCache.set(directory.id, buildImages(directory, entries));
+      directory.count = imageCache.get(directory.id).length;
+      directory.scannedAt = Date.now();
+      writeCachedIndex(directory, entries);
+    }
+    if (token !== loadToken) return;
+    const next = collectImages(activeDirectories);
+    if (!sameImageSet(next, state.images)) setImages(next);
+  }
+
+  state.loading = false;
+  elements.loading.hidden = state.visible >= state.shuffled.length;
+  renderShell();
+  renderDirectories();
+  renderMore();
+}
+
+async function switchGallery(id) {
+  if (id === state.activeGallery && state.images.length) {
+    renderGalleryPicker();
+    return;
+  }
+  sessionStorage.setItem(scrollKey(state.activeGallery), String(window.scrollY));
+  state.activeGallery = id;
+  localStorage.setItem('activeGallery', id);
+  state.favoritesOnly = false;
+  elements.favoriteFilter.classList.remove('active');
+  state.directories = await sourcesFor(id);
+  state.directories.forEach((directory) => directoryMap.set(directory.id, directory));
+  subdirectoryHandles.clear();
+  setImages([]);
+  renderGalleryPicker();
+  renderDirectories();
+  await loadGallery();
+  restoreScroll(Number(sessionStorage.getItem(scrollKey(id)) || 0));
+}
+
+/* -------------------------------------------------------------------------- */
+/* shell, directories, gallery menu                                           */
+/* -------------------------------------------------------------------------- */
+
+function toast(message) {
+  elements.toast.textContent = message;
+  elements.toast.classList.add('show');
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => elements.toast.classList.remove('show'), 2400);
+}
+
+function renderShell() {
+  const hasDirectories = state.directories.length > 0;
+  const enabledDirectories = state.directories.filter((directory) => directory.enabled !== false).length;
+  const hasImages = state.images.length > 0;
+  elements.galleryEmpty.hidden = state.loading || hasImages;
+  elements.galleryEmptyText.textContent = hasDirectories ? t('reconnect') : t('empty');
+  elements.galleryAddButton.textContent = hasDirectories ? t('reconnectButton') : t('select');
+  elements.shuffleButton.disabled = !hasImages;
+  elements.favoriteFilter.disabled = !hasImages;
+  elements.imageCount.textContent = hasImages
+    ? t('imageCount')(enabledDirectories, state.images.length)
+    : hasDirectories
+      ? t('needReconnect')
+      : t('none');
+}
+
+function galleryName(gallery) {
+  return gallery.id === 'default' ? t('defaultGallery') : gallery.name;
+}
+
+function renderGalleryPicker() {
+  const active = state.galleries.find((gallery) => gallery.id === state.activeGallery);
+  elements.currentGalleryName.textContent = active ? galleryName(active) : t('defaultGallery');
+  elements.galleryOptions.replaceChildren();
+
+  state.galleries.forEach((gallery) => {
+    const row = document.createElement('div');
+    row.className = 'gallery-option-row';
+
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `gallery-option${gallery.id === state.activeGallery ? ' active' : ''}`;
+    button.dataset.galleryId = gallery.id;
+    button.setAttribute('role', 'menuitem');
+    const label = document.createElement('span');
+    label.textContent = galleryName(gallery);
+    button.appendChild(label);
+    if (gallery.id === state.activeGallery) {
+      const check = document.createElement('span');
+      check.className = 'check';
+      check.textContent = '✓';
+      button.appendChild(check);
+    }
+    button.onclick = () => {
+      closeGalleryMenu();
+      switchGallery(gallery.id);
+    };
+
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = `gallery-remove${pendingDeleteGallery === gallery.id ? ' confirming' : ''}`;
+    remove.title = t('deleteGallery');
+    remove.textContent = pendingDeleteGallery === gallery.id ? t('confirmDelete') : '×';
+    remove.onclick = async (event) => {
+      event.stopPropagation();
+      if (pendingDeleteGallery !== gallery.id) {
+        pendingDeleteGallery = gallery.id;
+        renderGalleryPicker();
+        return;
+      }
+      pendingDeleteGallery = null;
+      await deleteGallery(gallery.id);
+    };
+
+    row.append(button, remove);
+    elements.galleryOptions.appendChild(row);
+  });
+}
+
+function closeGalleryMenu() {
+  elements.galleryMenu.hidden = true;
+  elements.galleryMenuButton.setAttribute('aria-expanded', 'false');
+  if (pendingDeleteGallery) {
+    pendingDeleteGallery = null;
+    renderGalleryPicker();
+  }
+}
+
+async function createGallery(name) {
+  const gallery = { id: newId(), name: name.slice(0, 40), createdAt: Date.now() };
+  await saveGallery(gallery);
+  state.galleries.push(gallery);
+  await switchGallery(gallery.id);
+  toast(t('galleryCreated')(gallery.name));
+}
+
+async function deleteGallery(id) {
+  if (state.galleries.length <= 1) {
+    toast(t('keepOneGallery'));
+    return;
+  }
+  const sources = await sourcesFor(id);
+  for (const source of sources) {
+    imageCache.delete(source.id);
+    directoryMap.delete(source.id);
+    await removeSource(source.id);
+    await removeCachedIndex(source.id);
+  }
+  await pruneFavorites(sources.map((source) => source.id));
+  await removeGalleryRecord(id);
+  state.galleries = state.galleries.filter((gallery) => gallery.id !== id);
+  if (state.activeGallery === id) {
+    await switchGallery(state.galleries[0].id);
+  } else {
+    renderGalleryPicker();
+    renderShell();
+  }
+  toast(t('galleryDeleted'));
+}
+
+function renderDirectories() {
+  elements.directoryList.replaceChildren();
+  if (!state.directories.length) {
+    const empty = document.createElement('p');
+    empty.className = 'directory-detail';
+    empty.textContent = t('emptyDirectories');
+    elements.directoryList.appendChild(empty);
+    return;
+  }
+
+  state.directories.forEach((directory) => {
+    const row = document.createElement('div');
+    row.className = 'directory-row';
+
+    const icon = document.createElement('span');
+    icon.className = 'folder-icon';
+    icon.textContent = '▰';
+    icon.setAttribute('aria-hidden', 'true');
+
+    const info = document.createElement('div');
+    const name = document.createElement('div');
+    name.className = 'directory-name';
+    name.textContent = directory.name;
+    const detail = document.createElement('div');
+    detail.className = 'directory-detail';
+    detail.textContent =
+      directory.count === null || directory.permitted === false
+        ? t('permission')
+        : t('photoCount')(directory.count ?? 0);
+    info.append(name, detail);
+
+    row.append(icon, info);
+
+    if (directory.count === null || directory.permitted === false) {
+      const reconnect = document.createElement('button');
+      reconnect.type = 'button';
+      reconnect.className = 'reconnect-button';
+      reconnect.textContent = t('reconnectShort');
+      reconnect.onclick = async () => {
+        if (await requestPermissionFor(directory)) {
+          await loadGallery();
+        } else {
+          toast(t('permissionDenied'));
+        }
+      };
+      row.appendChild(reconnect);
+    } else {
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = `toggle-button${directory.enabled === false ? ' off' : ''}`;
+      toggle.textContent = '●';
+      toggle.setAttribute('aria-label', `${t('toggleDirectory')} ${directory.name}`);
+      toggle.onclick = async () => {
+        directory.enabled = directory.enabled === false;
+        await saveSource(directory);
+        await loadGallery();
+      };
+      row.appendChild(toggle);
+    }
+
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'remove-button';
+    remove.textContent = '×';
+    remove.setAttribute('aria-label', `${t('removeDirectory')} ${directory.name}`);
+    remove.onclick = async () => {
+      imageCache.delete(directory.id);
+      directoryMap.delete(directory.id);
+      await removeSource(directory.id);
+      await removeCachedIndex(directory.id);
+      pruneFavorites([directory.id]);
+      state.directories = state.directories.filter((entry) => entry.id !== directory.id);
+      await loadGallery();
+    };
+    row.appendChild(remove);
+
+    elements.directoryList.appendChild(row);
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* masonry gallery                                                            */
+/* -------------------------------------------------------------------------- */
+
+function createCard(image, index) {
+  const card = document.createElement('button');
+  card.type = 'button';
+  card.className = 'photo-card';
+  card.dataset.index = String(index);
+  card.dataset.estimatedHeight = String(DEFAULT_CARD_HEIGHT);
+  card.setAttribute('aria-label', image.name);
+
+  const shell = document.createElement('span');
+  shell.className = 'image-shell';
+
+  const img = document.createElement('img');
+  img.alt = image.name;
+  img.decoding = 'async';
+  img.draggable = false;
+
+  const mark = document.createElement('span');
+  mark.className = 'load-mark';
+  mark.setAttribute('aria-hidden', 'true');
+
+  shell.append(img, mark);
+
+  const meta = document.createElement('span');
+  meta.className = 'photo-meta';
+  meta.textContent = image.name;
+
+  card.append(shell, meta);
+  card.addEventListener('click', () => {
+    lastFocusedCard = card;
+    openLightbox(index);
+  });
+  return card;
+}
+
+function applyAspect(image, card) {
+  if (!image.width || !image.height) return;
+  const shell = card.querySelector('.image-shell');
+  if (shell) shell.style.aspectRatio = `${image.width} / ${image.height}`;
+  const column = card.parentElement;
+  if (!column || !column.classList.contains('gallery-column')) return;
+  const estimated = Math.max(80, ((card.clientWidth || image.width || 320) * image.height) / image.width);
+  column.dataset.height = String(
+    Number(column.dataset.height || 0) - Number(card.dataset.estimatedHeight || DEFAULT_CARD_HEIGHT) + estimated,
+  );
+  card.dataset.estimatedHeight = String(estimated);
+}
+
+function ensureColumns() {
+  const count = columnCountFor(window.innerWidth);
+  let columns = [...elements.gallery.querySelectorAll('.gallery-column')];
+  if (columns.length === count) return columns;
+
+  const cards = [...elements.gallery.querySelectorAll('.photo-card')];
+  elements.gallery.replaceChildren();
+  columns = [];
+  for (let index = 0; index < count; index += 1) {
+    const column = document.createElement('div');
+    column.className = 'gallery-column';
+    column.dataset.height = '0';
+    elements.gallery.appendChild(column);
+    columns.push(column);
+  }
+  // Re-flow into the shortest column (keeps the masonry balanced on resize).
+  cards.forEach((card) => {
+    const column = shortestColumn(columns);
+    column.appendChild(card);
+    column.dataset.height = String(Number(column.dataset.height || 0) + Number(card.dataset.estimatedHeight || DEFAULT_CARD_HEIGHT));
+  });
+  return columns;
+}
+
+function shouldLoadMore() {
+  if (state.loading || state.renderPending || state.visible >= state.shuffled.length) return false;
+  const columns = [...elements.gallery.querySelectorAll('.gallery-column')];
+  if (!columns.length) return true;
+  return Math.min(...columns.map((column) => column.getBoundingClientRect().bottom)) < window.innerHeight + 1400;
+}
+
+function isLive(version, card) {
+  return version === state.renderVersion && card.isConnected;
+}
+
+let cardWidthCache = 0;
+
+/** CSS pixel width of one masonry card, measured from the live layout. */
+function cardWidth() {
+  if (cardWidthCache) return cardWidthCache;
+  const columns = columnCountFor(window.innerWidth);
+  const available = elements.gallery.clientWidth || window.innerWidth;
+  const gap = parseFloat(getComputedStyle(elements.gallery).columnGap) || 0;
+  cardWidthCache = Math.max(64, (available - gap * (columns - 1)) / columns);
+  return cardWidthCache;
+}
+
+function thumbnailWidth() {
+  return thumbnailWidthFor(cardWidth(), window.devicePixelRatio || 1);
+}
+
+function renderMore() {
+  if (state.loading || state.renderPending || state.visible >= state.shuffled.length) {
+    if (!state.loading) elements.loading.hidden = true;
+    return;
+  }
+
+  state.renderPending = true;
+  const version = state.renderVersion;
+
+  const run = () => {
+    if (version !== state.renderVersion) {
+      state.renderPending = false;
+      return;
+    }
+    const columns = ensureColumns();
+    const width = thumbnailWidth();
+    const end = Math.min(state.visible + BATCH_SIZE, state.shuffled.length);
+    for (let index = state.visible; index < end; index += 1) {
+      const image = state.shuffled[index];
+      const card = createCard(image, index);
+      const column = shortestColumn(columns);
+      column.appendChild(card);
+      column.dataset.height = String(Number(column.dataset.height || 0) + DEFAULT_CARD_HEIGHT);
+      queuePreview({ image, card, version, width });
+    }
+    state.visible = end;
+    state.renderPending = false;
+  };
+
+  const finish = () => {
+    run();
+    if (version !== state.renderVersion) return;
+    elements.loading.hidden = state.visible >= state.shuffled.length;
+    if (state.pendingScroll !== null) {
+      window.scrollTo(0, state.pendingScroll);
+      if (!shouldLoadMore()) state.pendingScroll = null;
+    }
+    requestAnimationFrame(() => {
+      if (shouldLoadMore()) renderMore();
+    });
+  };
+
+  if ('requestIdleCallback' in window) requestIdleCallback(finish, { timeout: 250 });
+  else requestAnimationFrame(finish);
+}
+
+function restoreScroll(target) {
+  if (!target) return;
+  state.pendingScroll = target;
+  requestAnimationFrame(() => {
+    window.scrollTo(0, target);
+    if (!shouldLoadMore()) state.pendingScroll = null;
+  });
+}
+
+function reshuffle({ scroll = true } = {}) {
+  const source = state.favoritesOnly
+    ? state.images.filter((image) => state.favorites.has(image.key))
+    : state.images;
+  if (state.favoritesOnly && !source.length) toast(t('noFavorites'));
+  state.shuffled = shuffle(source);
+  state.visible = 0;
+  state.renderVersion += 1;
+  state.renderPending = false;
+  state.previewQueue.length = 0;
+  elements.gallery.replaceChildren();
+  elements.loading.hidden = state.shuffled.length === 0;
+  renderMore();
+  if (scroll) {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    toast(t('reshuffled'));
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* thumbnail preview queue                                                    */
+/* -------------------------------------------------------------------------- */
+
+function queuePreview(task) {
+  state.previewQueue.push(task);
+  pumpPreviewQueue();
+}
+
+function pumpPreviewQueue() {
+  while (state.previewWorkers < THUMBNAIL_CONCURRENCY && state.previewQueue.length) {
+    const task = state.previewQueue.shift();
+    state.previewWorkers += 1;
+    loadPreview(task)
+      .catch(() => {})
+      .finally(() => {
+        state.previewWorkers -= 1;
+        pumpPreviewQueue();
+      });
+  }
+}
+
+function paintCard(image, card, version, url) {
+  if (!isLive(version, card)) return;
+  const img = card.querySelector('img');
+  if (!img) return;
+  img.addEventListener(
+    'load',
+    () => {
+      card.classList.add('is-loaded');
+      if (!image.width) {
+        image.width = img.naturalWidth;
+        image.height = img.naturalHeight;
+        applyAspect(image, card);
+      }
+    },
+    { once: true },
+  );
+  img.addEventListener('error', () => card.remove(), { once: true });
+  img.src = url;
+}
+
+function isLoadedThumb(image) {
+  return Boolean(image.thumb && objectUrls.has(image.thumb.key));
+}
+
+async function loadPreview({ image, card, version, width }) {
+  if (!isLive(version, card)) return;
+  const thumbKey = thumbKeyFor(image.cacheKey, width);
+
+  // 1. already decoded this exact size
+  const existing = objectUrlFor(thumbKey);
+  if (existing) {
+    image.thumb = { key: thumbKey, url: existing };
+    applyAspect(image, card);
+    paintCard(image, card, version, existing);
+    return;
+  }
+
+  // 2. a cheaper tier we already decoded still looks fine (e.g. after resize)
+  if (isLoadedThumb(image)) {
+    const url = objectUrlFor(image.thumb.key);
+    if (url) {
+      applyAspect(image, card);
+      paintCard(image, card, version, url);
+      return;
+    }
+  }
+
+  // 3. cached on disk for this tier
+  const cached = await getThumbnail(thumbKey);
+  if (!isLive(version, card)) return;
+  if (cached?.blob) {
+    image.width = cached.width;
+    image.height = cached.height;
+    applyAspect(image, card);
+    const url = rememberObjectUrl(thumbKey, URL.createObjectURL(cached.blob));
+    image.thumb = { key: thumbKey, url };
+    paintCard(image, card, version, url);
+    return;
+  }
+
+  const file = await fileFor(image).catch(() => null);
+  if (!isLive(version, card)) return;
+  if (!file) {
+    card.classList.add('is-missing');
+    return;
+  }
+
+  const extension = image.name.split('.').pop().toLowerCase();
+  const animatable = extension === 'gif' || extension === 'svg';
+  if (!animatable && supportsBitmap) {
+    const thumbnail = await makeThumbnail(file, width).catch(() => null);
+    if (!isLive(version, card)) return;
+    if (thumbnail) {
+      image.width = thumbnail.width;
+      image.height = thumbnail.height;
+      applyAspect(image, card);
+      const url = rememberObjectUrl(thumbKey, URL.createObjectURL(thumbnail.blob));
+      image.thumb = { key: thumbKey, url };
+      paintCard(image, card, version, url);
+      putThumbnail(thumbKey, thumbnail, width);
+      return;
+    }
+  }
+
+  const url = rememberObjectUrl(thumbKey, URL.createObjectURL(file));
+  image.thumb = { key: thumbKey, url };
+  paintCard(image, card, version, url);
+}
+
+/* -------------------------------------------------------------------------- */
+/* lightbox                                                                   */
+/* -------------------------------------------------------------------------- */
+
+function formatCaption(image) {
+  if (!image.size) return image.path;
+  const kilobytes = Math.max(1, Math.round(image.size / 1024));
+  const date = new Date(image.lastModified).toLocaleDateString(state.locale === 'zh' ? 'zh-CN' : 'en-US');
+  return `${image.path} · ${kilobytes} KB · ${date}`;
+}
+
+function applyZoom() {
+  const img = elements.lightboxImage;
+  const maxX = Math.max(0, ((state.zoom - 1) * img.offsetWidth) / 2);
+  const maxY = Math.max(0, ((state.zoom - 1) * img.offsetHeight) / 2);
+  state.panX = clamp(state.panX, -maxX, maxX);
+  state.panY = clamp(state.panY, -maxY, maxY);
+  img.style.setProperty('--zoom', String(state.zoom));
+  img.style.setProperty('--pan-x', `${state.panX}px`);
+  img.style.setProperty('--pan-y', `${state.panY}px`);
+  elements.lightbox.classList.toggle('is-zoomed', state.zoom > 1);
+}
+
+function zoomBy(delta) {
+  state.zoom = clamp(Number((state.zoom + delta).toFixed(2)), 0.5, 4);
+  if (state.zoom <= 1) {
+    state.panX = 0;
+    state.panY = 0;
+  }
+  applyZoom();
+}
+
+function updateFavoriteButton(image) {
+  elements.favoriteImage.classList.toggle('active', Boolean(image && state.favorites.has(image.key)));
+}
+
+async function openLightbox(index) {
+  const image = state.shuffled[index];
+  if (!image) return;
+  const token = (lightboxToken += 1);
+
+  state.activeIndex = index;
+  state.zoom = 1;
+  state.panX = 0;
+  state.panY = 0;
+  if (state.lightboxUrl) URL.revokeObjectURL(state.lightboxUrl);
+  state.lightboxUrl = null;
+
+  elements.lightboxCaption.textContent = formatCaption(image);
+  updateFavoriteButton(image);
+  applyZoom();
+
+  // Show the already-decoded thumbnail first so navigation feels instant.
+  const previewUrl = isLoadedThumb(image) ? objectUrlFor(image.thumb.key) : null;
+  elements.lightboxImage.removeAttribute('src');
+  if (previewUrl) elements.lightboxImage.src = previewUrl;
+  if (!elements.lightbox.open) elements.lightbox.showModal();
+
+  const file = await fileFor(image).catch(() => null);
+  if (token !== lightboxToken) return;
+  if (!file) {
+    toast(t('imageUnreadable'));
+    return;
+  }
+
+  elements.lightboxCaption.textContent = formatCaption(image);
+  state.lightboxUrl = URL.createObjectURL(file);
+  elements.lightboxImage.src = state.lightboxUrl;
+  applyZoom();
+}
+
+function moveLightbox(step) {
+  if (!state.shuffled.length) return;
+  openLightbox((state.activeIndex + step + state.shuffled.length) % state.shuffled.length);
+}
+
+function closeLightbox() {
+  lightboxToken += 1;
+  if (state.lightboxUrl) URL.revokeObjectURL(state.lightboxUrl);
+  state.lightboxUrl = null;
+  elements.lightboxImage.removeAttribute('src');
+  if (lastFocusedCard?.isConnected) lastFocusedCard.focus({ preventScroll: true });
+}
+
+/* -------------------------------------------------------------------------- */
+/* adding folders                                                             */
+/* -------------------------------------------------------------------------- */
+
+function addSourceToGallery(handle) {
+  return {
+    id: newId(),
+    galleryId: state.activeGallery,
+    name: handle.name,
+    handle,
+    enabled: true,
+  };
+}
+
+/** Adds a folder to the active gallery unless it is already linked there. */
+async function linkDirectory(handle) {
+  for (const directory of state.directories) {
+    if (typeof directory.handle?.isSameEntry !== 'function') continue;
+    try {
+      if (await directory.handle.isSameEntry(handle)) {
+        toast(t('directoryExists'));
+        return false;
+      }
+    } catch {
+      /* a stale handle cannot be compared, keep the new one */
+    }
+  }
+  const source = addSourceToGallery(handle);
+  await saveSource(source);
+  state.directories.push(source);
+  directoryMap.set(source.id, source);
+  return true;
+}
+
+async function pickDirectory() {
+  if (!window.showDirectoryPicker) {
+    toast(t('dirUnsupported'));
+    return;
+  }
+  try {
+    const handle = await window.showDirectoryPicker({ mode: 'read' });
+    if (await linkDirectory(handle)) await loadGallery();
+  } catch (error) {
+    if (error.name !== 'AbortError') toast(t('dirReadFailed'));
+  }
+}
+
+async function reconnectDirectories() {
+  const pending = state.directories.filter((directory) => directory.enabled !== false);
+  if (!pending.length) return;
+  let granted = 0;
+  for (const directory of pending) {
+    if (await requestPermissionFor(directory)) {
+      granted += 1;
+      continue;
+    }
+    // Every permission prompt needs a fresh user gesture, so stop here and let
+    // the user click again (or use the per-folder button) for the next folder.
+    break;
+  }
+  if (granted) await loadGallery();
+  else toast(t('permissionDenied'));
+}
+
+/* -------------------------------------------------------------------------- */
+/* locale                                                                     */
+/* -------------------------------------------------------------------------- */
+
+function applyLocale() {
+  document.documentElement.lang = state.locale === 'zh' ? 'zh-CN' : 'en';
+  document.title = t('title');
+  document.querySelectorAll('[data-i18n]').forEach((node) => {
+    node.textContent = t(node.dataset.i18n);
+  });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach((node) => {
+    node.placeholder = t(node.dataset.i18nPlaceholder);
+  });
+  document.querySelectorAll('[data-i18n-aria]').forEach((node) => {
+    node.setAttribute('aria-label', t(node.dataset.i18nAria));
+  });
+  document.querySelectorAll('[data-i18n-title]').forEach((node) => {
+    node.title = t(node.dataset.i18nTitle);
+  });
+  elements.languageButton.textContent = state.locale === 'zh' ? 'EN' : '中';
+  elements.languageButton.setAttribute('aria-label', t('switchLanguage'));
+  renderGalleryPicker();
+  renderShell();
+  renderDirectories();
+}
+
+/* -------------------------------------------------------------------------- */
+/* events                                                                     */
+/* -------------------------------------------------------------------------- */
+
+elements.addButton.onclick = pickDirectory;
+elements.dialogAddButton.onclick = pickDirectory;
+elements.galleryAddButton.onclick = () => (state.directories.length ? reconnectDirectories() : pickDirectory());
+elements.manageButton.onclick = () => elements.directoryDialog.showModal();
+elements.refreshButton.onclick = async () => {
+  state.directories.forEach((directory) => {
+    directory.scannedAt = 0;
+  });
+  imageCache.clear();
+  subdirectoryHandles.clear();
+  await loadGallery({ rescan: true });
+  toast(t('indexRefreshed'));
+};
+elements.shuffleButton.onclick = () => reshuffle();
+elements.favoriteFilter.onclick = () => {
+  state.favoritesOnly = !state.favoritesOnly;
+  elements.favoriteFilter.classList.toggle('active', state.favoritesOnly);
+  reshuffle();
+};
+elements.languageButton.onclick = () => {
+  state.locale = state.locale === 'zh' ? 'en' : 'zh';
+  localStorage.setItem('locale', state.locale);
+  applyLocale();
+};
+
+elements.galleryMenuButton.onclick = (event) => {
+  event.stopPropagation();
+  const open = elements.galleryMenu.hidden;
+  elements.galleryMenu.hidden = !open;
+  elements.galleryMenuButton.setAttribute('aria-expanded', String(open));
+};
+elements.newGalleryButton.onclick = () => {
+  closeGalleryMenu();
+  elements.galleryNameInput.value = '';
+  elements.galleryDialog.showModal();
+  elements.galleryNameInput.focus();
+};
+elements.galleryForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const name = elements.galleryNameInput.value.trim();
+  if (!name) return;
+  elements.galleryDialog.close();
+  await createGallery(name);
+});
+
+document.addEventListener('click', (event) => {
+  if (!event.target.closest('.gallery-switcher')) closeGalleryMenu();
+  if (!event.target.closest('.gallery-menu') && pendingDeleteGallery) {
+    pendingDeleteGallery = null;
+    renderGalleryPicker();
+  }
+});
+
+document.querySelectorAll('[data-close]').forEach((button) => {
+  button.onclick = () => document.getElementById(button.dataset.close).close();
+});
+
+elements.lightbox.addEventListener('click', (event) => {
+  if (event.target === elements.lightbox || event.target === elements.lightbox.querySelector('figure')) {
+    elements.lightbox.close();
+  }
+});
+elements.directoryDialog.addEventListener('click', (event) => {
+  if (event.target === elements.directoryDialog) elements.directoryDialog.close();
+});
+elements.galleryDialog.addEventListener('click', (event) => {
+  if (event.target === elements.galleryDialog) elements.galleryDialog.close();
+});
+
+/* ---- lightbox controls --------------------------------------------------- */
+
+elements.favoriteImage.onclick = () => {
+  const image = state.shuffled[state.activeIndex];
+  if (!image) return;
+  if (state.favorites.has(image.key)) state.favorites.delete(image.key);
+  else state.favorites.add(image.key);
+  localStorage.setItem('favorites', JSON.stringify([...state.favorites]));
+  updateFavoriteButton(image);
+};
+
+elements.zoomIn.onclick = () => zoomBy(0.25);
+elements.zoomOut.onclick = () => zoomBy(-0.25);
+elements.fullscreenImage.onclick = () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else elements.lightbox.requestFullscreen().catch(() => {});
+};
+elements.previousImage.onclick = () => moveLightbox(-1);
+elements.nextImage.onclick = () => moveLightbox(1);
+
+elements.lightboxImage.addEventListener('dblclick', () => {
+  if (state.zoom === 1) {
+    state.zoom = 2;
+    applyZoom();
+  } else {
+    state.zoom = 1;
+    state.panX = 0;
+    state.panY = 0;
+    applyZoom();
+  }
+});
+
+elements.lightbox.addEventListener(
+  'wheel',
+  (event) => {
+    event.preventDefault();
+    zoomBy(event.deltaY < 0 ? 0.15 : -0.15);
+  },
+  { passive: false },
+);
+
+let panDrag = null;
+
+elements.lightboxImage.addEventListener('pointerdown', (event) => {
+  if (state.zoom <= 1) return;
+  panDrag = { id: event.pointerId, x: event.clientX, y: event.clientY, panX: state.panX, panY: state.panY };
+  elements.lightboxImage.setPointerCapture?.(event.pointerId);
+  elements.lightboxImage.classList.add('is-panning');
+});
+
+elements.lightboxImage.addEventListener('pointermove', (event) => {
+  if (!panDrag || event.pointerId !== panDrag.id) return;
+  state.panX = panDrag.panX + (event.clientX - panDrag.x);
+  state.panY = panDrag.panY + (event.clientY - panDrag.y);
+  applyZoom();
+});
+
+['pointerup', 'pointercancel'].forEach((type) => {
+  elements.lightboxImage.addEventListener(type, () => {
+    if (!panDrag) return;
+    panDrag = null;
+    elements.lightboxImage.classList.remove('is-panning');
+  });
+});
+
+elements.lightbox.addEventListener('close', closeLightbox);
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') closeGalleryMenu();
+  if (!elements.lightbox.open) return;
+  if (event.key === 'ArrowLeft') moveLightbox(-1);
+  else if (event.key === 'ArrowRight') moveLightbox(1);
+  else if (event.key === '+' || event.key === '=') zoomBy(0.25);
+  else if (event.key === '-') zoomBy(-0.25);
+  else if (event.key === '0') {
+    state.zoom = 1;
+    state.panX = 0;
+    state.panY = 0;
+    applyZoom();
+  }
+});
+
+/* ---- infinite scroll & resize ------------------------------------------- */
+
+const loadObserver = new IntersectionObserver(
+  (entries) => {
+    if (entries[0].isIntersecting) renderMore();
+  },
+  { rootMargin: '1200px 0px' },
+);
 loadObserver.observe(elements.loading);
-elements.lightbox.addEventListener('close',()=>{if(state.lightboxUrl)URL.revokeObjectURL(state.lightboxUrl);state.lightboxUrl=null;elements.lightboxImage.removeAttribute('src');});
-elements.lightbox.addEventListener('wheel',event=>{event.preventDefault();state.zoom=Math.max(.5,Math.min(4,state.zoom+(event.deltaY<0?.15:-.15)));elements.lightboxImage.style.setProperty('--zoom',state.zoom)},{passive:false});
-elements.lightboxImage.addEventListener('dblclick',()=>{state.zoom=state.zoom===1?2:1;elements.lightboxImage.style.setProperty('--zoom',state.zoom)});
-window.addEventListener('beforeunload',revokeUrls);
-let dragDepth=0;window.addEventListener('dragenter',event=>{event.preventDefault();dragDepth++;document.body.classList.add('dragging')});window.addEventListener('dragover',event=>event.preventDefault());window.addEventListener('dragleave',()=>{if(--dragDepth<=0){dragDepth=0;document.body.classList.remove('dragging')}});window.addEventListener('drop',async event=>{event.preventDefault();dragDepth=0;document.body.classList.remove('dragging');const handles=await Promise.all([...event.dataTransfer.items].map(item=>item.getAsFileSystemHandle?.()));for(const handle of handles){if(handle?.kind==='directory'){const item={id:crypto.randomUUID(),galleryId:state.activeGallery,name:handle.name,handle,count:0,enabled:true};await saveDirectory(item);state.directories.push(item);}}if(handles.some(handle=>handle?.kind==='directory'))await loadAll();else toast('请拖入一个目录');});
-let scrollTimer,loadFrame;window.addEventListener('scroll',()=>{clearTimeout(scrollTimer);scrollTimer=setTimeout(()=>sessionStorage.setItem(`galleryScroll:${state.activeGallery}`,String(scrollY)),150);if(!loadFrame)loadFrame=requestAnimationFrame(()=>{loadFrame=0;if(shouldLoadMore())renderMore();});},{passive:true});
-let resizeTimer;window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(ensureGalleryColumns,160)});
 
-(async function init(){state.galleries=await loadGalleries();if(!state.galleries.some(gallery=>gallery.id===state.activeGallery))state.activeGallery=state.galleries[0].id;state.directories=await savedDirectories();applyLocale();if(state.directories.length)await loadAll();const savedScroll=Number(sessionStorage.getItem(`galleryScroll:${state.activeGallery}`)||0);if(savedScroll)requestAnimationFrame(()=>scrollTo(0,savedScroll));})();
+let scrollTimer = null;
+let loadFrame = 0;
 
-if(location.hostname==='127.0.0.1'&&'serviceWorker'in navigator)window.addEventListener('load',async()=>{const registration=await navigator.serviceWorker.getRegistration('./');await registration?.unregister();if('caches'in window)await caches.delete('picviewer-shell-v1');});
+window.addEventListener(
+  'scroll',
+  () => {
+    clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => {
+      if (state.pendingScroll !== null) return;
+      sessionStorage.setItem(scrollKey(state.activeGallery), String(window.scrollY));
+    }, 150);
+    if (!loadFrame) {
+      loadFrame = requestAnimationFrame(() => {
+        loadFrame = 0;
+        if (shouldLoadMore()) renderMore();
+      });
+    }
+  },
+  { passive: true },
+);
+
+let resizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    cardWidthCache = 0;
+    ensureColumns();
+    if (shouldLoadMore()) renderMore();
+  }, 160);
+});
+
+window.addEventListener('beforeunload', () => {
+  revokeObjectUrls();
+  if (state.lightboxUrl) URL.revokeObjectURL(state.lightboxUrl);
+});
+
+/* ---- drag & drop -------------------------------------------------------- */
+
+let dragDepth = 0;
+
+window.addEventListener('dragenter', (event) => {
+  event.preventDefault();
+  dragDepth += 1;
+  document.body.classList.add('dragging');
+});
+window.addEventListener('dragover', (event) => event.preventDefault());
+window.addEventListener('dragleave', () => {
+  dragDepth -= 1;
+  if (dragDepth <= 0) {
+    dragDepth = 0;
+    document.body.classList.remove('dragging');
+  }
+});
+window.addEventListener('drop', async (event) => {
+  event.preventDefault();
+  dragDepth = 0;
+  document.body.classList.remove('dragging');
+  const handles = await Promise.all(
+    [...event.dataTransfer.items].map((item) => item.getAsFileSystemHandle?.()).filter(Boolean),
+  );
+  const directories = handles.filter((handle) => handle?.kind === 'directory');
+  if (!directories.length) {
+    toast(t('dropDirectory'));
+    return;
+  }
+  let linked = false;
+  for (const handle of directories) {
+    if (await linkDirectory(handle)) linked = true;
+  }
+  if (linked) await loadGallery();
+});
+
+/* -------------------------------------------------------------------------- */
+/* boot                                                                       */
+/* -------------------------------------------------------------------------- */
+
+async function init() {
+  // Ask once so the browser does not evict folder handles and thumbnails.
+  navigator.storage?.persist?.().catch(() => {});
+
+  try {
+    state.galleries = await loadGalleries();
+  } catch {
+    state.galleries = [{ id: 'default', name: '默认图库', createdAt: Date.now() }];
+  }
+  if (!state.galleries.some((gallery) => gallery.id === state.activeGallery)) {
+    state.activeGallery = state.galleries[0].id;
+    localStorage.setItem('activeGallery', state.activeGallery);
+  }
+
+  try {
+    state.directories = await sourcesFor(state.activeGallery);
+  } catch {
+    state.directories = [];
+  }
+  state.directories.forEach((directory) => directoryMap.set(directory.id, directory));
+
+  applyLocale();
+  restoreScroll(Number(sessionStorage.getItem(scrollKey(state.activeGallery)) || 0));
+  if (state.directories.length) await loadGallery();
+}
+
+init();

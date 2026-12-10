@@ -11,7 +11,7 @@
   </head>
   <body>
     <header class="topbar">
-      <a class="brand" href="#" aria-label="PicViewer 首页">
+      <a class="brand" href="#" aria-label="PicViewer">
         <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="10" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="16" width="7" height="4" rx="1.5"/></svg></span>
         <span>PicViewer</span>
       </a>
@@ -23,13 +23,13 @@
           </button>
           <div id="galleryMenu" class="gallery-menu" role="menu" hidden>
             <div id="galleryOptions" class="gallery-options"></div>
-            <button id="newGalleryButton" class="new-gallery-item" type="button" role="menuitem"><span>＋</span>新建图库</button>
+            <button id="newGalleryButton" class="new-gallery-item" type="button" role="menuitem"><span aria-hidden="true">＋</span><span data-i18n="newGallery">新建图库</span></button>
           </div>
         </div>
         <button id="languageButton" class="language-button" type="button" aria-label="Switch language">EN</button>
         <span id="imageCount" class="count">尚未添加图片</span>
-        <button id="favoriteFilter" class="icon-button" type="button" disabled aria-label="只看收藏" title="只看收藏">♡</button>
-        <button id="shuffleButton" class="icon-button" type="button" disabled aria-label="换一批图片" title="换一批">
+        <button id="favoriteFilter" class="icon-button" type="button" disabled data-i18n-aria="favoritesOnly" data-i18n-title="favoritesOnly" aria-label="只看收藏" title="只看收藏">♡</button>
+        <button id="shuffleButton" class="icon-button" type="button" disabled data-i18n-aria="shuffle" data-i18n-title="shuffle" aria-label="换一批" title="换一批">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>
         </button>
         <button id="addButton" class="primary-button" type="button">
@@ -51,24 +51,37 @@
           <p id="galleryEmptyText">还没有关联图片目录</p>
           <button id="galleryAddButton" class="primary-button" type="button">选择目录</button>
         </div>
-        <div id="gallery" class="gallery" aria-live="polite"></div>
+        <div id="gallery" class="gallery"></div>
         <div id="loading" class="loading" hidden><span></span><span></span><span></span></div>
       </section>
     </main>
 
     <dialog id="directoryDialog" class="dialog">
-      <div class="dialog-head"><div><p class="eyebrow" data-i18n="sources">图片来源</p><h2 data-i18n="directories">关联目录</h2></div><button class="close-button" data-close="directoryDialog" aria-label="关闭">×</button></div>
+      <div class="dialog-head"><div><p class="eyebrow" data-i18n="sources">图片来源</p><h2 data-i18n="directories">关联目录</h2></div><button class="close-button" type="button" data-close="directoryDialog" data-i18n-aria="close" aria-label="关闭">×</button></div>
       <div id="directoryList" class="directory-list"></div>
       <button id="dialogAddButton" class="primary-button wide" type="button" data-i18n="addAnother">+ 添加另一个目录</button>
       <p class="dialog-tip" data-i18n="permissionTip">浏览器重新打开后，可能需要你再次授权目录访问。</p>
     </dialog>
 
+    <dialog id="galleryDialog" class="dialog dialog-compact">
+      <div class="dialog-head"><div><p class="eyebrow" data-i18n="newGallery">新建图库</p><h2 data-i18n="newGallery">新建图库</h2></div><button class="close-button" type="button" data-close="galleryDialog" data-i18n-aria="close" aria-label="关闭">×</button></div>
+      <form id="galleryForm" class="dialog-form" novalidate>
+        <input id="galleryNameInput" class="text-input" type="text" maxlength="40" autocomplete="off" data-i18n-placeholder="galleryNamePlaceholder" placeholder="给图库起个名字" required />
+        <button class="primary-button wide" type="submit" data-i18n="create">创建</button>
+      </form>
+    </dialog>
+
     <dialog id="lightbox" class="lightbox">
-      <button class="lightbox-close" data-close="lightbox" aria-label="关闭预览">×</button>
-      <button id="previousImage" class="nav-button previous" aria-label="上一张">‹</button>
-      <figure><img id="lightboxImage" alt="" /><figcaption id="lightboxCaption"></figcaption></figure>
-      <div class="zoom-tools"><button id="zoomOut" aria-label="缩小">−</button><button id="favoriteImage" aria-label="收藏">♡</button><button id="zoomIn" aria-label="放大">＋</button><button id="fullscreenImage" aria-label="全屏">⛶</button></div>
-      <button id="nextImage" class="nav-button next" aria-label="下一张">›</button>
+      <button class="lightbox-close" type="button" data-close="lightbox" data-i18n-aria="close" aria-label="关闭预览">×</button>
+      <button id="previousImage" class="nav-button previous" type="button" data-i18n-aria="previous" aria-label="上一张">‹</button>
+      <figure><img id="lightboxImage" alt="" draggable="false" /><figcaption id="lightboxCaption"></figcaption></figure>
+      <div class="zoom-tools">
+        <button id="zoomOut" type="button" data-i18n-aria="zoomOut" aria-label="缩小">−</button>
+        <button id="favoriteImage" type="button" data-i18n-aria="favorite" aria-label="收藏">♡</button>
+        <button id="zoomIn" type="button" data-i18n-aria="zoomIn" aria-label="放大">＋</button>
+        <button id="fullscreenImage" type="button" data-i18n-aria="fullscreen" aria-label="全屏">⛶</button>
+      </div>
+      <button id="nextImage" class="nav-button next" type="button" data-i18n-aria="next" aria-label="下一张">›</button>
     </dialog>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -76,5 +89,3 @@
     <script type="module" src="./app.js"></script>
   </body>
 </html>
-
-
