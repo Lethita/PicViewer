@@ -1,7 +1,8 @@
 param([int]$Port = 4173)
 
 $ErrorActionPreference = 'Stop'
-$root = [IO.Path]::GetFullPath($PSScriptRoot)
+$root = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd([IO.Path]::DirectorySeparatorChar)
+$rootPrefix = $root + [IO.Path]::DirectorySeparatorChar
 $url = "http://127.0.0.1:$Port/"
 
 try {
@@ -28,7 +29,7 @@ try {
             $relative = [Uri]::UnescapeDataString($context.Request.Url.AbsolutePath.TrimStart('/'))
             if ([string]::IsNullOrWhiteSpace($relative)) { $relative = 'index.html' }
             $file = [IO.Path]::GetFullPath([IO.Path]::Combine($root, $relative.Replace('/', [IO.Path]::DirectorySeparatorChar)))
-            if (-not $file.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -or -not [IO.File]::Exists($file)) {
+            if (-not $file.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase) -or -not [IO.File]::Exists($file)) {
                 $context.Response.StatusCode = 404
                 $body = [Text.Encoding]::UTF8.GetBytes('Not Found')
             } else {

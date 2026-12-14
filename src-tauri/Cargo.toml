@@ -1,6 +1,6 @@
 [package]
 name = "picviewer"
-version = "0.0.1"
+version = "0.0.2"
 description = "A private local image browser"
 edition = "2021"
 license = "MIT"
@@ -10,4 +10,14 @@ repository = "https://github.com/Lethita/PicViewer"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+notify = "8"
+image = { version = "0.25", default-features = false, features = [
+  "jpeg",
+  "png",
+  "gif",
+  "webp",
+  "bmp",
+] }
