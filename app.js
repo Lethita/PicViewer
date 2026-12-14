@@ -373,6 +373,8 @@ async function readCachedIndex(directory) {
       return null;
     }
     const entries = chunkRecords.flatMap((record) => record?.entries || []);
+    // A chunk lost to an interrupted write must never show a partial gallery.
+    if (typeof meta.total === 'number' && entries.length !== meta.total) return null;
     directory.scannedAt = meta.scannedAt || 0;
     return buildImages(directory, entries);
   } catch {
@@ -380,7 +382,7 @@ async function readCachedIndex(directory) {
   }
 }
 
-function writeCachedIndex(directory, entries) {
+async function writeCachedIndex(directory, entries) {
   const records = entries.map(({ name, relativePath, size, lastModified }) => ({ name, relativePath, size, lastModified }));
   const chunks = [];
   for (let start = 0; start < records.length; start += INDEX_CHUNK_SIZE) {
@@ -388,30 +390,35 @@ function writeCachedIndex(directory, entries) {
   }
   const scannedAt = Date.now();
 
-  return (async () => {
-    try {
-      const db = await openDb();
-      await new Promise((resolve, reject) => {
-        const tx = db.transaction('index', 'readwrite');
-        const store = tx.objectStore('index');
-        const cursorRequest = store.openKeyCursor(indexRange(directory.id));
-        cursorRequest.onsuccess = () => {
-          const cursor = cursorRequest.result;
-          if (!cursor) return;
-          store.delete(cursor.primaryKey);
-          cursor.continue();
-        };
-        chunks.forEach((chunk, index) => {
-          store.put({ scannedAt, directoryId: directory.id, version: INDEX_VERSION, entries: chunk }, indexChunkKey(directory.id, index));
-        });
-        store.put({ scannedAt, directoryId: directory.id, version: INDEX_VERSION, chunkCount: chunks.length, total: records.length }, indexMetaKey(directory.id));
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
+  try {
+    const db = await openDb();
+    // Read the previous chunk keys first: deleting them from a live cursor
+    // while writing would also remove the chunks written below, because the
+    // cursor keeps iterating keys that were just added.
+    const previousKeys = await new Promise((resolve, reject) => {
+      const tx = db.transaction('index', 'readonly');
+      const request = tx.objectStore('index').getAllKeys(indexRange(directory.id));
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('index', 'readwrite');
+      const store = tx.objectStore('index');
+      previousKeys.forEach((key) => store.delete(key));
+      chunks.forEach((chunk, index) => {
+        store.put({ scannedAt, directoryId: directory.id, version: INDEX_VERSION, entries: chunk }, indexChunkKey(directory.id, index));
       });
-    } catch {
-      /* the index is a cache: a failed write only costs a rescan next time */
-    }
-  })();
+      store.put(
+        { scannedAt, directoryId: directory.id, version: INDEX_VERSION, chunkCount: chunks.length, total: records.length },
+        indexMetaKey(directory.id),
+      );
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    /* the index is a cache: a failed write only costs a rescan next time */
+  }
 }
 
 async function removeCachedIndex(directoryId) {
@@ -786,6 +793,9 @@ async function loadGallery({ rescan = false } = {}) {
       directory.count = null;
       continue;
     }
+    // The asset protocol scope lives in memory, so folders stored in a previous
+    // session must be allowed again or originals/thumbnails 403 after a restart.
+    if (directory.kind === 'path') native.allowFolder(directory.path).catch(() => {});
     const cached = rescan ? null : imageCache.get(directory.id) || (await readCachedIndex(directory));
     if (cached) {
       imageCache.set(directory.id, cached);
@@ -803,10 +813,20 @@ async function loadGallery({ rescan = false } = {}) {
   if (toScan.length) {
     showLoading(true);
     for (const directory of toScan) {
-      const entries = await scanDirectory(directory, (found) => {
-        if (token === loadToken) elements.imageCount.textContent = t('indexing')(found);
-      });
+      let entries;
+      try {
+        entries = await scanDirectory(directory, (found) => {
+          if (token === loadToken) elements.imageCount.textContent = t('indexing')(found);
+        });
+      } catch {
+        // A deleted folder, an unmounted drive or a locked directory must only
+        // affect that folder, never the whole gallery.
+        directory.unavailable = true;
+        directory.count = null;
+        continue;
+      }
       if (token !== loadToken) return;
+      directory.unavailable = false;
       imageCache.set(directory.id, buildImages(directory, entries));
       directory.count = imageCache.get(directory.id).length;
       directory.scannedAt = Date.now();
@@ -858,11 +878,20 @@ function toast(message) {
 
 function renderShell() {
   const hasDirectories = state.directories.length > 0;
-  const enabledDirectories = state.directories.filter((directory) => directory.enabled !== false).length;
+  const enabled = state.directories.filter((directory) => directory.enabled !== false);
+  const enabledDirectories = enabled.length;
   const hasImages = state.images.length > 0;
+  const needsPermission = enabled.some((directory) => directory.permitted === false);
+  const unavailable = enabled.some((directory) => directory.unavailable);
   elements.galleryEmpty.hidden = state.loading || hasImages;
-  elements.galleryEmptyText.textContent = hasDirectories ? t('reconnect') : t('empty');
-  elements.galleryAddButton.textContent = hasDirectories ? t('reconnectButton') : t('select');
+  elements.galleryEmptyText.textContent = needsPermission
+    ? t('reconnect')
+    : unavailable
+      ? t('folderUnavailable')
+      : hasDirectories
+        ? t('emptyFolder')
+        : t('empty');
+  elements.galleryAddButton.textContent = needsPermission ? t('reconnectButton') : t('select');
   elements.shuffleButton.disabled = !hasImages;
   elements.favoriteFilter.disabled = !hasImages;
   elements.imageCount.textContent = hasImages
@@ -991,15 +1020,18 @@ function renderDirectories() {
     name.textContent = directory.name;
     const detail = document.createElement('div');
     detail.className = 'directory-detail';
-    detail.textContent =
-      directory.count === null || directory.permitted === false
+    detail.textContent = directory.unavailable
+      ? t('folderUnavailable')
+      : directory.count === null || directory.permitted === false
         ? t('permission')
         : t('photoCount')(directory.count ?? 0);
     info.append(name, detail);
 
     row.append(icon, info);
 
-    if (directory.count === null || directory.permitted === false) {
+    if (directory.unavailable) {
+      // Nothing to reconnect: the folder is gone or the drive is missing.
+    } else if (directory.count === null || directory.permitted === false) {
       const reconnect = document.createElement('button');
       reconnect.type = 'button';
       reconnect.className = 'reconnect-button';
@@ -1849,6 +1881,13 @@ async function init() {
 
   applyLocale();
   restoreScroll(Number(sessionStorage.getItem(scrollKey(state.activeGallery)) || 0));
+
+  // The in-memory byte estimate starts at zero every session, so audit the
+  // stored cache once (and enforce the budget) instead of only after writes.
+  const auditThumbnails = () => trimThumbnailCache();
+  if ('requestIdleCallback' in window) requestIdleCallback(auditThumbnails, { timeout: 4000 });
+  else setTimeout(auditThumbnails, 2000);
+
   if (state.directories.length) await loadGallery();
 }
 

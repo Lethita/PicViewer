@@ -31,6 +31,11 @@ const THUMBNAIL_QUALITY: u8 = 82;
 /// How many entries are collected between progress events.
 const PROGRESS_STEP: usize = 200;
 
+/// Refuse absurd decodes instead of letting one file exhaust memory. The web
+/// layer falls back to the original through the asset protocol on failure.
+const MAX_IMAGE_SIDE: u32 = 30000;
+const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+
 #[derive(Default)]
 pub struct LibraryState {
     /// folder path -> OS watcher keeping it alive
@@ -175,9 +180,14 @@ fn render_thumbnail(path: &Path, width: u32) -> Result<(Vec<u8>, u32, u32), Stri
     use image::ImageDecoder;
 
     let file = fs::File::open(path).map_err(|error| error.to_string())?;
-    let reader = image::ImageReader::new(std::io::BufReader::new(file))
+    let mut reader = image::ImageReader::new(std::io::BufReader::new(file))
         .with_guessed_format()
         .map_err(|error| error.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(|error| error.to_string())?;
     // Honour EXIF orientation so portrait photos are not rendered sideways.
     let orientation = decoder.orientation().map_err(|error| error.to_string())?;

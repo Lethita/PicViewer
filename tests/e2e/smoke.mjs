@@ -111,7 +111,7 @@ export async function runSmoke(page, { log = console.log } = {}) {
   assert.equal(await page.locator('#addButton span[data-i18n]').textContent(), 'Add folder');
   assert.equal(await page.locator('#shuffleButton').getAttribute('aria-label'), 'Shuffle');
   assert.equal(await page.locator('#previousImage').getAttribute('aria-label'), 'Previous');
-  assert.equal(await page.locator('#galleryEmptyText').textContent(), "Reconnect this gallery's folders");
+  assert.equal(await page.locator('#galleryEmptyText').textContent(), 'No images in these folders');
   await page.locator('#languageButton').click();
   assert.equal(await page.locator('html').getAttribute('lang'), 'zh-CN');
 
@@ -162,11 +162,22 @@ export async function runSmoke(page, { log = console.log } = {}) {
   await page.waitForTimeout(500);
   assert.equal(await page.locator('.photo-card').count(), IMAGE_COUNT);
 
-  step('index: refresh rescans and keeps the gallery');
+  step('index: refresh rescans, rewrites the shards and keeps them usable');
   await page.locator('#refreshButton').click();
   await page.waitForTimeout(1500);
   assert.equal(await page.locator('.photo-card').count(), IMAGE_COUNT);
   assert.match(await page.locator('#toast').textContent(), /刷新/);
+  assert.deepEqual(
+    await indexKeys(page),
+    ['seed-dir#0000', 'seed-dir#meta'],
+    'a rescan must not delete its own chunks (live-cursor regression)',
+  );
+
+  step('index: the rewritten shards are used on the next start');
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('.photo-card.is-loaded', { timeout: 20000 });
+  assert.equal(await page.locator('.photo-card').count(), IMAGE_COUNT);
+  assert.equal(await page.locator('#imageCount').textContent(), '1 个目录 · 11 张图片');
 
   step('folders: disable, enable');
   await page.locator('#manageButton').click();

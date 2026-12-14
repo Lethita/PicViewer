@@ -48,6 +48,7 @@ export async function installNativeMock(page) {
         case 'pick_folder':
           return '/mock/picked';
         case 'scan_folder': {
+          if (args.path === '/mock/gone') throw new Error('ENOENT: no such folder');
           const root = await directoryFor(args.path);
           const entries = [];
           const walk = async (directory, prefix) => {
@@ -191,6 +192,13 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   assert.ok(commands.includes('scan_folder'), 'scanning must go through scan_folder');
   assert.ok(commands.includes('watch_folder'), 'native folders must be watched');
   assert.ok(commands.includes('make_thumbnail'), 'thumbnails must be rendered natively');
+  const allowedPaths = await page.evaluate(() =>
+    window.__mockCalls.filter((call) => call.command === 'allow_folder').map((call) => call.args.path),
+  );
+  assert.ok(
+    allowedPaths.includes('/mock/travel'),
+    'a folder stored in a previous session must be allowed in the asset scope again after a restart',
+  );
   assert.ok(
     !commands.some((command) => command.startsWith('plugin:')),
     'no permission/picker plugin calls are needed for an existing folder',
@@ -228,6 +236,40 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   assert.equal(await page.locator('#lightbox').evaluate((node) => node.open), true);
   await page.keyboard.press('Escape');
   await page.waitForTimeout(200);
+
+  step('native: an unreadable folder only loses itself');
+  await page.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('shiguang-db');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('sources', 'readwrite');
+      tx.objectStore('sources').put({
+        id: 'gone-dir',
+        galleryId: 'default',
+        kind: 'path',
+        name: 'gone',
+        path: '/mock/gone',
+        enabled: true,
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  });
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('.photo-card.is-loaded', { timeout: 20000 });
+  await page.waitForTimeout(500);
+  assert.equal(await page.locator('.photo-card').count(), 11, 'the healthy folder must still render');
+  assert.equal(await page.locator('#loading').evaluate((node) => node.hidden), true, 'the spinner must not get stuck');
+  await page.locator('#manageButton').click();
+  await page.waitForSelector('#directoryDialog[open]');
+  const detail = await page.locator('.directory-row', { hasText: 'gone' }).locator('.directory-detail').textContent();
+  assert.match(detail, /无法访问/);
+  await page.locator('.directory-row', { hasText: 'gone' }).locator('.remove-button').click();
+  await page.waitForTimeout(600);
+  await page.keyboard.press('Escape');
 
   step('native: folder change notification triggers a rescan');
   const before = await page.evaluate(() => window.__mockCalls.length);
