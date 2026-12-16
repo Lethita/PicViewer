@@ -120,6 +120,36 @@ export async function addTestVideo(page, { folderName = 'travel', name = 'clip.w
   );
 }
 
+/** Writes a byte-identical pair and a re-encoded copy of the same picture. */
+export async function addDuplicateImages(page, { folderName = 'travel' } = {}) {
+  await page.evaluate(async (folder) => {
+    const paint = async (width, height, quality) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext('2d');
+      const gradient = context.createLinearGradient(0, 0, width, height);
+      gradient.addColorStop(0, '#101010');
+      gradient.addColorStop(1, '#f0f0f0');
+      context.fillStyle = gradient;
+      context.fillRect(0, 0, width, height);
+      return new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+    };
+    const root = await navigator.storage.getDirectory();
+    const directory = await root.getDirectoryHandle(folder, { create: true });
+    const write = async (name, blob) => {
+      const handle = await directory.getFileHandle(name, { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+    };
+    const original = await paint(320, 240, 0.8);
+    await write('dup-a.jpg', original);
+    await write('dup-b.jpg', original);
+    await write('similar.jpg', await paint(320, 240, 0.35));
+  }, folderName);
+}
+
 /** Thumbnail cache facts: tiers, byte budget bookkeeping and stored dimensions. */
 export function thumbnailCacheInfo(page) {
   return page.evaluate(async () => {

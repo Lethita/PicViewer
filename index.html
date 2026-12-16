@@ -45,7 +45,7 @@
           <div>
             <h1 data-i18n="images">图片</h1>
           </div>
-          <div class="heading-actions"><button id="refreshButton" class="text-button" type="button" data-i18n="refresh">刷新索引</button><button id="manageButton" class="text-button" type="button" data-i18n="manage">管理目录</button></div>
+          <div class="heading-actions"><button id="duplicatesButton" class="text-button" type="button" data-i18n="duplicates">重复图片</button><button id="refreshButton" class="text-button" type="button" data-i18n="refresh">刷新索引</button><button id="manageButton" class="text-button" type="button" data-i18n="manage">管理目录</button></div>
         </div>
         <div id="galleryEmpty" class="gallery-empty" hidden>
           <p id="galleryEmptyText">还没有关联图片目录</p>
@@ -69,6 +69,17 @@
         <input id="galleryNameInput" class="text-input" type="text" maxlength="40" autocomplete="off" data-i18n-placeholder="galleryNamePlaceholder" placeholder="给图库起个名字" required />
         <button class="primary-button wide" type="submit" data-i18n="create">创建</button>
       </form>
+    </dialog>
+
+    <dialog id="duplicatesDialog" class="dialog dialog-wide">
+      <div class="dialog-head"><div><p class="eyebrow" data-i18n="duplicates">重复图片</p><h2 data-i18n="duplicatesTitle">查找重复</h2></div><button class="close-button" type="button" data-close="duplicatesDialog" data-i18n-aria="close" aria-label="关闭">×</button></div>
+      <p id="duplicatesStatus" class="duplicates-status"></p>
+      <div id="duplicatesList" class="duplicates-list"></div>
+      <div class="dialog-actions">
+        <button id="duplicatesScanButton" class="primary-button" type="button" data-i18n="duplicatesScan">开始扫描</button>
+        <button id="duplicatesCancelButton" class="text-button" type="button" data-i18n="duplicatesCancel" hidden>取消</button>
+        <button id="duplicatesRestoreButton" class="text-button" type="button" hidden></button>
+      </div>
     </dialog>
 
     <dialog id="lightbox" class="lightbox">

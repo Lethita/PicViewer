@@ -33,6 +33,7 @@ If PicViewer is already running on the default port, the launcher opens the exis
 - Videos play in the lightbox with native controls (Space toggles playback); grid cards show a poster frame and duration. The browser build draws the poster with canvas; the desktop build asks `ffmpeg` when it is on PATH and otherwise shows a placeholder card
 - Randomized masonry layout with incremental loading
 - Full-size preview, zoom with drag-to-pan, fullscreen mode, and keyboard navigation
+- Find duplicates: byte-identical copies (size + edge SHA-256, then full SHA-256) and visually similar pictures (64-bit dHash), with one-click hiding from the gallery — files are never deleted
 - Remember folder handles and thumbnails with IndexedDB, plus a sharded folder index so the next start renders almost instantly instead of rescanning everything
 - Thumbnails are generated off-thread (Rust on desktop, a Web Worker in the browser), sized to the actual column width, and kept within a byte budget
 - Chinese and English interface

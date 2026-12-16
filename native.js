@@ -75,6 +75,16 @@ export async function videoPoster(path, width) {
   return decodeThumbnailPayload(await invoke('video_poster', { path, width }));
 }
 
+/** Content hashes (SHA-256 hex) for duplicate detection; `full = false` hashes the edges only. */
+export function hashFiles(paths, full) {
+  return invoke('hash_files', { paths, full });
+}
+
+/** Perceptual (difference) hashes; entries are `{ hash, width, height, flat }` or null. */
+export function dhashFiles(paths) {
+  return invoke('dhash_files', { paths });
+}
+
 /** `asset:` URL for an original file (scoped through `allow_folder`). */
 export function fileUrl(path) {
   return tauri.core.convertFileSrc(path);

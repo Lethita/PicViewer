@@ -9,7 +9,7 @@
 
 import assert from 'node:assert/strict';
 
-import { addTestVideo, seedGallery, thumbnailCacheInfo } from './seed.mjs';
+import { addDuplicateImages, addTestVideo, seedGallery, thumbnailCacheInfo } from './seed.mjs';
 
 /** Installs the mock before any page script runs. */
 export async function installNativeMock(page) {
@@ -95,6 +95,76 @@ export async function installNativeMock(page) {
           header.setUint32(4, natural.height, true);
           payload.set(new Uint8Array(await blob.arrayBuffer()), 8);
           return payload.buffer;
+        }
+        case 'hash_files': {
+          const toHex = (buffer) =>
+            [...new Uint8Array(buffer)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+          const results = [];
+          for (const path of args.paths) {
+            try {
+              const file = await fileFor(path);
+              if (args.full) {
+                results.push(toHex(await crypto.subtle.digest('SHA-256', await file.arrayBuffer())));
+              } else {
+                const windowSize = 64 * 1024;
+                const head = new Uint8Array(await file.slice(0, windowSize).arrayBuffer());
+                const tail =
+                  file.size > windowSize
+                    ? new Uint8Array(await file.slice(file.size - windowSize).arrayBuffer())
+                    : new Uint8Array();
+                const data = new Uint8Array(8 + head.length + tail.length);
+                new DataView(data.buffer).setBigUint64(0, BigInt(file.size), true);
+                data.set(head, 8);
+                data.set(tail, 8 + head.length);
+                results.push(toHex(await crypto.subtle.digest('SHA-256', data)));
+              }
+            } catch {
+              results.push(null);
+            }
+          }
+          return results;
+        }
+        case 'dhash_files': {
+          const results = [];
+          for (const path of args.paths) {
+            try {
+              const file = await fileFor(path);
+              const bitmap = await createImageBitmap(file);
+              const canvas = new OffscreenCanvas(9, 8);
+              const context = canvas.getContext('2d');
+              context.drawImage(bitmap, 0, 0, 9, 8);
+              const { data } = context.getImageData(0, 0, 9, 8);
+              const grid = [];
+              for (let index = 0; index < 72; index += 1) {
+                const offset = index * 4;
+                grid.push(Math.round(0.299 * data[offset] + 0.587 * data[offset + 1] + 0.114 * data[offset + 2]));
+              }
+              let hash = '';
+              let nibble = 0;
+              let bits = 0;
+              for (let row = 0; row < 8; row += 1) {
+                for (let column = 0; column < 8; column += 1) {
+                  nibble = (nibble << 1) | (grid[row * 9 + column] > grid[row * 9 + column + 1] ? 1 : 0);
+                  bits += 1;
+                  if (bits === 4) {
+                    hash += nibble.toString(16);
+                    nibble = 0;
+                    bits = 0;
+                  }
+                }
+              }
+              results.push({
+                hash,
+                width: bitmap.width,
+                height: bitmap.height,
+                flat: Math.max(...grid) - Math.min(...grid) <= 6,
+              });
+              bitmap.close();
+            } catch {
+              results.push(null);
+            }
+          }
+          return results;
         }
         case 'video_poster':
           // Mirrors a machine without ffmpeg: the web layer must fall back to
@@ -355,4 +425,68 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   await page.keyboard.press('Escape');
   await page.waitForTimeout(200);
   assert.equal(await page.locator('#lightboxVideo').evaluate((node) => node.getAttribute('src')), null);
+
+  step('native: duplicate detection through hash_files / dhash_files');
+  await addDuplicateImages(page, { folderName: 'dups' });
+  await page.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('shiguang-db');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('sources', 'readwrite');
+      tx.objectStore('sources').put({
+        id: 'dups-dir',
+        galleryId: 'default',
+        kind: 'path',
+        name: 'dups',
+        path: '/mock/dups',
+        enabled: true,
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  });
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('.photo-card.is-loaded', { timeout: 30000 });
+  await page.waitForTimeout(400);
+  const beforeHidden = await page.locator('.photo-card').count();
+
+  await page.locator('#duplicatesButton').click();
+  await page.waitForSelector('#duplicatesDialog[open]');
+  await page.locator('#duplicatesScanButton').click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('#duplicatesList .duplicate-group').length > 0,
+    null,
+    { timeout: 60000 },
+  );
+  await page.waitForFunction(() => !document.querySelector('#duplicatesScanButton').disabled, null, {
+    timeout: 60000,
+  });
+
+  const exactGroup = page
+    .locator('.duplicate-group')
+    .filter({ has: page.locator('.duplicate-group-head', { hasText: '完全相同' }) })
+    .filter({ hasText: 'dup-a.jpg' });
+  assert.equal(await exactGroup.count(), 1);
+  assert.equal(await exactGroup.locator('.duplicate-row').count(), 2);
+  assert.match(await exactGroup.locator('.duplicate-group-head').textContent(), /完全相同 × 2/);
+  const similarGroups = page
+    .locator('.duplicate-group')
+    .filter({ has: page.locator('.duplicate-group-head', { hasText: '视觉相似' }) })
+    .filter({ hasText: 'similar.jpg' });
+  assert.ok((await similarGroups.count()) > 0);
+
+  const duplicateCommands = await page.evaluate(() => window.__mockCalls.map((call) => call.command));
+  assert.ok(duplicateCommands.includes('hash_files'), 'content hashing must run in Rust');
+  assert.ok(duplicateCommands.includes('dhash_files'), 'perceptual hashing must run in Rust');
+
+  await exactGroup.locator('.duplicate-row', { hasText: 'dup-b.jpg' }).locator('.duplicate-toggle').click();
+  await page.waitForTimeout(400);
+  assert.equal(await page.locator('.photo-card').count(), beforeHidden - 1);
+  await page.locator('#duplicatesRestoreButton').click();
+  await page.waitForTimeout(400);
+  assert.equal(await page.locator('.photo-card').count(), beforeHidden);
+  await page.keyboard.press('Escape');
 }

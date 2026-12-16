@@ -11,7 +11,13 @@ import {
   cacheKeyFor,
   clamp,
   columnCountFor,
+  dhashFromGrid,
+  formatBytes,
   formatDuration,
+  groupExactDuplicates,
+  groupSimilarImages,
+  hammingDistanceHex,
+  isFlatGrid,
   isImageName,
   isMediaName,
   mediaKindFor,
@@ -19,6 +25,7 @@ import {
   sameImageSet,
   shortestColumn,
   shuffle,
+  sizeCollisions,
   thumbKeyFor,
   thumbnailWidthFor,
 } from '../shared.js';
@@ -171,4 +178,93 @@ test('planThumbnailEvictions is a no-op when the cache fits', () => {
   const records = [{ key: 'a', bytes: 10 }];
   assert.deepEqual(planThumbnailEvictions(records, { bytesLimit: 10, countLimit: 1 }), { doomed: [], bytes: 10, count: 1 });
   assert.deepEqual(planThumbnailEvictions([], { bytesLimit: 10, countLimit: 1 }), { doomed: [], bytes: 0, count: 0 });
+});
+
+test('formatBytes uses binary units', () => {
+  assert.equal(formatBytes(0), '0 B');
+  assert.equal(formatBytes(1023), '1023 B');
+  assert.equal(formatBytes(1024), '1 KB');
+  assert.equal(formatBytes(1536), '1.5 KB');
+  assert.equal(formatBytes(12 * 1024 * 1024), '12 MB');
+});
+
+test('sizeCollisions keeps only files that share a size', () => {
+  const media = [
+    { key: 'a', size: 10 },
+    { key: 'b', size: 10 },
+    { key: 'c', size: 20 },
+    { key: 'd', size: 0 },
+  ];
+  assert.deepEqual(sizeCollisions(media).map((item) => item.key), ['a', 'b']);
+  assert.deepEqual(sizeCollisions([{ key: 'x', size: 5 }]), []);
+});
+
+test('groupExactDuplicates needs a full hash and groups equal content', () => {
+  const items = [
+    { key: 'a', full: 'aaa' },
+    { key: 'b', full: 'aaa' },
+    { key: 'c', full: 'ccc' },
+    { key: 'd', full: undefined },
+  ];
+  const groups = groupExactDuplicates(items);
+  assert.equal(groups.length, 1);
+  assert.deepEqual(groups[0].map((item) => item.key), ['a', 'b']);
+});
+
+test('hammingDistanceHex counts differing bits', () => {
+  assert.equal(hammingDistanceHex('0000', '0000'), 0);
+  assert.equal(hammingDistanceHex('0000', 'ffff'), 16);
+  assert.equal(hammingDistanceHex('0f0f', '0f0e'), 1);
+  assert.equal(hammingDistanceHex('abc', 'abc'), 0);
+  assert.equal(hammingDistanceHex('abc', 'abd'), 1);
+  assert.equal(hammingDistanceHex('zzzz', '0000'), Infinity);
+  assert.equal(hammingDistanceHex('', ''), Infinity);
+});
+
+test('dhashFromGrid encodes brighter-to-the-right pixels as zero bits', () => {
+  const rising = [];
+  const falling = [];
+  for (let row = 0; row < 8; row += 1) {
+    for (let column = 0; column < 9; column += 1) {
+      rising.push(column);
+      falling.push(9 - column);
+    }
+  }
+  assert.equal(dhashFromGrid(rising), '0000000000000000');
+  assert.equal(dhashFromGrid(falling), 'ffffffffffffffff');
+  assert.equal(dhashFromGrid(rising).length, 16);
+});
+
+test('isFlatGrid flags solid images', () => {
+  assert.equal(isFlatGrid(new Array(72).fill(120)), true);
+  assert.equal(isFlatGrid(new Array(72).fill(120).map((value, index) => value + (index % 3))), true);
+  assert.equal(isFlatGrid(new Array(72).fill(0).map((_, index) => index * 3)), false);
+});
+
+test('groupSimilarImages clusters close dHashes with guards', () => {
+  const base = { dhash: '0123456789abcdef', width: 900, height: 600, size: 1000 };
+  const near = { key: 'b', ...base, dhash: '0123456789abcdee' }; // distance 1
+  const far = { key: 'c', ...base, dhash: '0123ffffffffffff' }; // far away
+  assert.equal(
+    groupSimilarImages([{ key: 'a', ...base }, near, far]).length,
+    1,
+    'only the close pair groups',
+  );
+
+  const flat = { key: 'd', ...base, dhash: '0123456789abcdef', flat: true };
+  assert.equal(groupSimilarImages([{ key: 'a', ...base }, flat]).length, 0, 'flat images never match');
+
+  const differentAspect = { key: 'e', ...base, dhash: '0123456789abcdef', width: 600, height: 900 };
+  assert.equal(groupSimilarImages([{ key: 'a', ...base }, differentAspect]).length, 0, 'aspect ratio guard');
+
+  const huge = { key: 'f', ...base, dhash: '0123456789abcdef', size: 100000 };
+  assert.equal(groupSimilarImages([{ key: 'a', ...base }, huge]).length, 0, 'size ratio guard');
+
+  const otherBucket = { key: 'g', ...base, dhash: 'fedcba9876543210' };
+  assert.equal(groupSimilarImages([{ key: 'a', ...base }, otherBucket]).length, 0, 'unrelated hash');
+
+  // A single bit inside the first 16 bits must still match (band indexing).
+  const firstBandDiffers = { key: 'h', ...base, dhash: '1123456789abcdef' };
+  const banded = groupSimilarImages([{ key: 'a', ...base }, firstBandDiffers]);
+  assert.equal(banded.length, 1, 'band indexing finds near duplicates in the first band');
 });

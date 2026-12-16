@@ -19,6 +19,8 @@ fn main() {
             library::scan_folder,
             library::make_thumbnail,
             library::video_poster,
+            library::hash_files,
+            library::dhash_files,
             library::allow_folder,
             library::watch_folder,
             library::unwatch_folder,

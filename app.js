@@ -2,11 +2,18 @@ import {
   cacheKeyFor,
   clamp,
   columnCountFor,
+  dhashFromGrid,
+  formatBytes,
   formatDuration,
+  groupExactDuplicates,
+  groupSimilarImages,
+  hammingDistanceHex,
+  isFlatGrid,
   planThumbnailEvictions,
   sameImageSet,
   shortestColumn,
   shuffle,
+  sizeCollisions,
   thumbKeyFor,
   thumbnailWidthFor,
 } from './shared.js';
@@ -22,7 +29,7 @@ const OBJECT_URL_LIMIT = 600;
 const DEFAULT_CARD_HEIGHT = 160;
 const INDEX_STALE_AFTER = 6 * 60 * 60 * 1000;
 const DB_NAME = 'shiguang-db';
-const DB_VERSION = 5;
+const DB_VERSION = 6;
 
 /* -------------------------------------------------------------------------- */
 /* i18n                                                                       */
@@ -52,6 +59,7 @@ const state = {
   panX: 0,
   panY: 0,
   favorites: new Set(JSON.parse(localStorage.getItem('favorites') || '[]')),
+  hidden: new Set(JSON.parse(localStorage.getItem('hiddenKeys') || '[]')),
   favoritesOnly: false,
 };
 
@@ -113,6 +121,13 @@ const elements = {
   favoriteImage: $('#favoriteImage'),
   toast: $('#toast'),
   galleryDialog: $('#galleryDialog'),
+  duplicatesButton: $('#duplicatesButton'),
+  duplicatesDialog: $('#duplicatesDialog'),
+  duplicatesStatus: $('#duplicatesStatus'),
+  duplicatesList: $('#duplicatesList'),
+  duplicatesScanButton: $('#duplicatesScanButton'),
+  duplicatesCancelButton: $('#duplicatesCancelButton'),
+  duplicatesRestoreButton: $('#duplicatesRestoreButton'),
   galleryForm: $('#galleryForm'),
   galleryNameInput: $('#galleryNameInput'),
 };
@@ -152,6 +167,7 @@ function openDb() {
         if (!db.objectStoreNames.contains('sources')) db.createObjectStore('sources', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('galleries')) db.createObjectStore('galleries', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('index')) db.createObjectStore('index');
+        if (!db.objectStoreNames.contains('fingerprints')) db.createObjectStore('fingerprints');
         const hasThumbnails = db.objectStoreNames.contains('thumbnails');
         const thumbnails = hasThumbnails ? request.transaction.objectStore('thumbnails') : db.createObjectStore('thumbnails');
         if (!thumbnails.indexNames.contains('usedAt')) thumbnails.createIndex('usedAt', 'usedAt');
@@ -672,7 +688,8 @@ function buildImages(directory, entries) {
   });
 }
 
-const collectImages = (directories) => directories.flatMap((directory) => imageCache.get(directory.id) || []);
+const collectImages = (directories) =>
+  directories.flatMap((directory) => imageCache.get(directory.id) || []).filter((image) => !state.hidden.has(image.key));
 
 async function permissionFor(directory) {
   // Native (path) folders need no per-launch permission.
@@ -1789,6 +1806,374 @@ async function reconnectDirectories() {
 }
 
 /* -------------------------------------------------------------------------- */
+/* duplicate detection                                                        */
+/* -------------------------------------------------------------------------- */
+
+const duplicatesState = {
+  running: false,
+  cancelled: false,
+  scanned: false,
+  exactGroups: [],
+  similarGroups: [],
+};
+
+/** cacheKey -> { quick?, full?, dhash?, width?, height?, flat? } */
+const fingerprintCache = new Map();
+
+function setDuplicatesStatus(text) {
+  duplicatesState.status = text;
+  if (elements.duplicatesStatus) elements.duplicatesStatus.textContent = text;
+}
+
+async function loadFingerprint(image) {
+  const cached = fingerprintCache.get(image.cacheKey);
+  if (cached) return cached;
+  const stored = await dbGet('fingerprints', image.cacheKey).catch(() => null);
+  if (stored) fingerprintCache.set(image.cacheKey, stored);
+  return stored || null;
+}
+
+function rememberFingerprint(image, patch) {
+  const next = { ...(fingerprintCache.get(image.cacheKey) || {}), ...patch };
+  fingerprintCache.set(image.cacheKey, next);
+  dbPut('fingerprints', next, image.cacheKey).catch(() => {});
+  return next;
+}
+
+/** Runs `worker` over `items` with bounded concurrency; stops when cancelled. */
+async function mapLimit(items, limit, worker) {
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length && !duplicatesState.cancelled) {
+      const item = items[cursor];
+      cursor += 1;
+      await worker(item);
+    }
+  });
+  await Promise.all(runners);
+}
+
+async function digestHex(buffer) {
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/** Mirrors `quick_hash` in library.rs: [size u64][first 64KB][last 64KB]. */
+async function quickHashOfFile(file) {
+  const windowSize = 64 * 1024;
+  const head = new Uint8Array(await file.slice(0, windowSize).arrayBuffer());
+  const tail =
+    file.size > windowSize
+      ? new Uint8Array(await file.slice(Math.max(0, file.size - windowSize)).arrayBuffer())
+      : new Uint8Array();
+  const data = new Uint8Array(8 + head.byteLength + tail.byteLength);
+  new DataView(data.buffer).setBigUint64(0, BigInt(file.size), true);
+  data.set(head, 8);
+  data.set(tail, 8 + head.byteLength);
+  return digestHex(data);
+}
+
+const fullHashOfFile = async (file) => digestHex(await file.arrayBuffer());
+
+async function dhashOfFile(file) {
+  const bitmap = await createImageBitmap(file);
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = 9;
+    canvas.height = 8;
+    const context = canvas.getContext('2d', { willReadFrequently: true });
+    context.drawImage(bitmap, 0, 0, 9, 8);
+    const { data } = context.getImageData(0, 0, 9, 8);
+    const grid = [];
+    for (let index = 0; index < 72; index += 1) {
+      const offset = index * 4;
+      grid.push(Math.round(0.299 * data[offset] + 0.587 * data[offset + 1] + 0.114 * data[offset + 2]));
+    }
+    return { dhash: dhashFromGrid(grid), width: bitmap.width, height: bitmap.height, flat: isFlatGrid(grid) };
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function computeQuickHashes(images) {
+  const nativeImages = images.filter((image) => image.absolutePath);
+  const fileImages = images.filter((image) => !image.absolutePath);
+  if (nativeImages.length) {
+    const hashes = await native.hashFiles(nativeImages.map((image) => image.absolutePath), false).catch(() => []);
+    nativeImages.forEach((image, index) => {
+      if (hashes[index]) rememberFingerprint(image, { quick: hashes[index] });
+    });
+  }
+  await mapLimit(fileImages, 4, async (image) => {
+    const file = await fileFor(image).catch(() => null);
+    if (!file) return;
+    const quick = await quickHashOfFile(file).catch(() => null);
+    if (quick) rememberFingerprint(image, { quick });
+  });
+}
+
+async function computeFullHashes(images) {
+  const nativeImages = images.filter((image) => image.absolutePath);
+  const fileImages = images.filter((image) => !image.absolutePath);
+  if (nativeImages.length) {
+    const hashes = await native.hashFiles(nativeImages.map((image) => image.absolutePath), true).catch(() => []);
+    nativeImages.forEach((image, index) => {
+      if (hashes[index]) rememberFingerprint(image, { full: hashes[index] });
+    });
+  }
+  await mapLimit(fileImages, 2, async (image) => {
+    const file = await fileFor(image).catch(() => null);
+    if (!file) return;
+    const full = await fullHashOfFile(file).catch(() => null);
+    if (full) rememberFingerprint(image, { full });
+  });
+}
+
+async function computePerceptualHashes(images, onProgress) {
+  const nativeImages = images.filter((image) => image.absolutePath);
+  const fileImages = images.filter((image) => !image.absolutePath);
+  let done = 0;
+  const chunkSize = 24;
+
+  for (let start = 0; start < nativeImages.length; start += chunkSize) {
+    if (duplicatesState.cancelled) return;
+    const chunk = nativeImages.slice(start, start + chunkSize);
+    const results = await native.dhashFiles(chunk.map((image) => image.absolutePath)).catch(() => []);
+    results.forEach((result, index) => {
+      if (result?.hash) {
+        rememberFingerprint(chunk[index], {
+          dhash: result.hash,
+          width: result.width,
+          height: result.height,
+          flat: result.flat,
+        });
+      }
+    });
+    done += chunk.length;
+    onProgress?.(done);
+  }
+
+  await mapLimit(fileImages, 2, async (image) => {
+    const file = await fileFor(image).catch(() => null);
+    if (file) {
+      const result = await dhashOfFile(file).catch(() => null);
+      if (result) rememberFingerprint(image, result);
+    }
+    done += 1;
+    onProgress?.(done);
+  });
+}
+
+function toggleHidden(image) {
+  if (state.hidden.has(image.key)) state.hidden.delete(image.key);
+  else state.hidden.add(image.key);
+  localStorage.setItem('hiddenKeys', JSON.stringify([...state.hidden]));
+  const active = state.directories.filter((directory) => directory.enabled !== false);
+  const next = collectImages(active);
+  if (!sameImageSet(next, state.images)) setImages(next);
+  renderShell();
+  renderDuplicatesDialog();
+}
+
+function restoreHidden() {
+  if (!state.hidden.size) return;
+  state.hidden.clear();
+  localStorage.removeItem('hiddenKeys');
+  const active = state.directories.filter((directory) => directory.enabled !== false);
+  setImages(collectImages(active));
+  renderShell();
+  renderDuplicatesDialog();
+}
+
+async function scanDuplicates() {
+  if (duplicatesState.running) return;
+  duplicatesState.running = true;
+  duplicatesState.cancelled = false;
+  duplicatesState.scanned = false;
+  duplicatesState.exactGroups = [];
+  duplicatesState.similarGroups = [];
+  renderDuplicatesDialog();
+  setDuplicatesStatus(t('duplicatesScanning'));
+
+  try {
+    const images = state.images.filter((image) => !state.hidden.has(image.key));
+
+    // --- byte-identical: only files sharing a size can be identical --------
+    const candidates = sizeCollisions(images);
+    const missingQuick = [];
+    for (const image of candidates) {
+      const record = await loadFingerprint(image);
+      if (!record?.quick) missingQuick.push(image);
+    }
+    if (missingQuick.length) {
+      setDuplicatesStatus(t('duplicatesHashing')(0, missingQuick.length));
+      await computeQuickHashes(missingQuick);
+    }
+
+    const byQuick = new Map();
+    for (const image of candidates) {
+      const quick = fingerprintCache.get(image.cacheKey)?.quick;
+      if (!quick) continue;
+      const bucket = byQuick.get(quick);
+      if (bucket) bucket.push(image);
+      else byQuick.set(quick, [image]);
+    }
+    const quickCollisions = [...byQuick.values()].filter((group) => group.length > 1).flat();
+
+    const missingFull = [];
+    for (const image of quickCollisions) {
+      const record = await loadFingerprint(image);
+      if (!record?.full) missingFull.push(image);
+    }
+    if (missingFull.length) {
+      setDuplicatesStatus(t('duplicatesHashing')(0, missingFull.length));
+      await computeFullHashes(missingFull);
+    }
+
+    const exactItems = quickCollisions
+      .map((image) => ({ image, full: fingerprintCache.get(image.cacheKey)?.full }))
+      .filter((item) => item.full);
+    const exactGroups = groupExactDuplicates(exactItems).map((group) => group.map((item) => item.image));
+
+    // --- perceptual (visual) similarity ------------------------------------
+    const imageOnly = images.filter((image) => image.kind !== 'video');
+    const missingDhash = [];
+    for (const image of imageOnly) {
+      const record = await loadFingerprint(image);
+      if (!record?.dhash) missingDhash.push(image);
+    }
+    if (missingDhash.length) {
+      setDuplicatesStatus(t('duplicatesHashing')(0, missingDhash.length));
+      await computePerceptualHashes(missingDhash, (done) => {
+        setDuplicatesStatus(t('duplicatesHashing')(done, missingDhash.length));
+      });
+    }
+
+    const exactKeys = new Set(exactGroups.flat().map((image) => image.key));
+    const exactRepresentative = new Map();
+    exactGroups.forEach((group) => group.forEach((image) => exactRepresentative.set(image.key, group[0].key)));
+
+    // Exact copies are compared too: a re-encoded copy must be able to match
+    // them. Groups that add nothing over the exact groups are dropped, and at
+    // most one member per exact group is shown.
+    const similarityItems = imageOnly.map((image) => {
+      const record = fingerprintCache.get(image.cacheKey) || {};
+      return {
+        key: image.key,
+        image,
+        dhash: record.dhash,
+        width: record.width,
+        height: record.height,
+        flat: record.flat,
+        size: image.size,
+      };
+    });
+    const similarGroups = groupSimilarImages(similarityItems)
+      .map((group) => group.map((item) => item.image))
+      .filter((group) => group.some((image) => !exactKeys.has(image.key)))
+      .map((group) => {
+        const seen = new Set();
+        return group.filter((image) => {
+          const bucket = exactRepresentative.get(image.key) || image.key;
+          if (seen.has(bucket)) return false;
+          seen.add(bucket);
+          return true;
+        });
+      });
+
+    if (duplicatesState.cancelled) return;
+    duplicatesState.exactGroups = exactGroups;
+    duplicatesState.similarGroups = similarGroups;
+    duplicatesState.scanned = true;
+  } catch {
+    setDuplicatesStatus(t('duplicatesFailed'));
+  } finally {
+    duplicatesState.running = false;
+    renderDuplicatesDialog();
+  }
+}
+
+function createDuplicateRow(image) {
+  const hidden = state.hidden.has(image.key);
+  const row = document.createElement('div');
+  row.className = `duplicate-row${hidden ? ' is-hidden' : ''}`;
+
+  const thumb = document.createElement('div');
+  thumb.className = 'duplicate-thumb';
+  const thumbUrl = image.thumb && objectUrls.has(image.thumb.key) ? objectUrlFor(image.thumb.key) : null;
+  if (thumbUrl && image.kind !== 'video') {
+    const img = document.createElement('img');
+    img.src = thumbUrl;
+    img.alt = '';
+    thumb.appendChild(img);
+  } else {
+    thumb.textContent = image.kind === 'video' ? '\u25B6' : '\u25A1';
+  }
+
+  const info = document.createElement('div');
+  info.className = 'duplicate-info';
+  const name = document.createElement('div');
+  name.className = 'duplicate-name';
+  name.textContent = image.name;
+  const detail = document.createElement('div');
+  detail.className = 'duplicate-detail';
+  detail.textContent = `${image.path} · ${formatBytes(image.size || 0)}`;
+  info.append(name, detail);
+
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'text-button duplicate-toggle';
+  toggle.textContent = hidden ? t('duplicatesUnhide') : t('duplicatesHide');
+  toggle.onclick = () => toggleHidden(image);
+
+  row.append(thumb, info, toggle);
+  return row;
+}
+
+function renderDuplicatesDialog() {
+  if (!elements.duplicatesList) return;
+  elements.duplicatesScanButton.disabled = duplicatesState.running;
+  elements.duplicatesScanButton.textContent = duplicatesState.scanned ? t('duplicatesRescan') : t('duplicatesScan');
+  elements.duplicatesCancelButton.hidden = !duplicatesState.running;
+  elements.duplicatesRestoreButton.hidden = state.hidden.size === 0;
+  elements.duplicatesRestoreButton.textContent = t('duplicatesRestore')(state.hidden.size);
+
+  if (duplicatesState.running) return;
+
+  elements.duplicatesList.replaceChildren();
+  if (!duplicatesState.scanned) {
+    if (!duplicatesState.status) setDuplicatesStatus(t('duplicatesHint'));
+    return;
+  }
+
+  const { exactGroups, similarGroups } = duplicatesState;
+  setDuplicatesStatus(
+    exactGroups.length || similarGroups.length
+      ? t('duplicatesFound')(exactGroups.length, similarGroups.length)
+      : t('duplicatesNone'),
+  );
+
+  const appendGroup = (heading, items) => {
+    const section = document.createElement('div');
+    section.className = 'duplicate-group';
+    const head = document.createElement('div');
+    head.className = 'duplicate-group-head';
+    head.textContent = heading;
+    section.appendChild(head);
+    items.forEach((image) => section.appendChild(createDuplicateRow(image)));
+    elements.duplicatesList.appendChild(section);
+  };
+
+  for (const group of exactGroups) {
+    const wasted = group.slice(1).reduce((total, image) => total + (image.size || 0), 0);
+    appendGroup(t('exactGroup')(group.length, formatBytes(wasted)), group);
+  }
+  for (const group of similarGroups) {
+    appendGroup(t('similarGroup')(group.length), group);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
 /* locale                                                                     */
 /* -------------------------------------------------------------------------- */
 
@@ -1812,6 +2197,7 @@ function applyLocale() {
   renderGalleryPicker();
   renderShell();
   renderDirectories();
+  renderDuplicatesDialog();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1822,6 +2208,16 @@ elements.addButton.onclick = pickDirectory;
 elements.dialogAddButton.onclick = pickDirectory;
 elements.galleryAddButton.onclick = () => (state.directories.length ? reconnectDirectories() : pickDirectory());
 elements.manageButton.onclick = () => elements.directoryDialog.showModal();
+elements.duplicatesButton.onclick = () => {
+  elements.duplicatesDialog.showModal();
+  renderDuplicatesDialog();
+};
+elements.duplicatesScanButton.onclick = () => scanDuplicates();
+elements.duplicatesCancelButton.onclick = () => {
+  duplicatesState.cancelled = true;
+  setDuplicatesStatus(t('duplicatesCancelled'));
+};
+elements.duplicatesRestoreButton.onclick = () => restoreHidden();
 elements.refreshButton.onclick = async () => {
   state.directories.forEach((directory) => {
     directory.scannedAt = 0;
@@ -1885,6 +2281,9 @@ elements.directoryDialog.addEventListener('click', (event) => {
 });
 elements.galleryDialog.addEventListener('click', (event) => {
   if (event.target === elements.galleryDialog) elements.galleryDialog.close();
+});
+elements.duplicatesDialog.addEventListener('click', (event) => {
+  if (event.target === elements.duplicatesDialog) elements.duplicatesDialog.close();
 });
 
 /* ---- lightbox controls --------------------------------------------------- */

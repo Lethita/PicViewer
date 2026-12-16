@@ -2412,9 +2412,11 @@ dependencies = [
 name = "picviewer"
 version = "0.0.2"
 dependencies = [
+ "hex",
  "image",
  "notify",
  "serde",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 
-import { addTestVideo, indexKeys, seedGallery, thumbnailCacheInfo } from './seed.mjs';
+import { addDuplicateImages, addTestVideo, indexKeys, seedGallery, thumbnailCacheInfo } from './seed.mjs';
 
 const IMAGE_COUNT = 11; // 10 root images + 1 nested, `notes.txt` ignored
 
@@ -251,4 +251,63 @@ export async function runSmoke(page, { log = console.log } = {}) {
   assert.equal(released.src, null, 'closing drops the video source');
   assert.equal(released.hidden, true);
   assert.equal(await page.locator('#lightboxImage').evaluate((node) => node.hidden), false);
+
+  // ------------------------------------------------------------ duplicates --
+  step('duplicates: exact copies and a re-encoded copy are grouped');
+  await addDuplicateImages(page, { folderName: 'travel' });
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('.photo-card.is-loaded', { timeout: 30000 });
+  // The browser build has no folder watcher, so new files need a refresh.
+  await page.locator('#refreshButton').click();
+  await page.waitForFunction(
+    () => /14 张图片/.test(document.querySelector('#imageCount').textContent || ''),
+    null,
+    { timeout: 30000 },
+  );
+  await page.waitForTimeout(400);
+  const cardsBeforeHiding = await page.locator('.photo-card').count();
+
+  await page.locator('#duplicatesButton').click();
+  await page.waitForSelector('#duplicatesDialog[open]');
+  await page.locator('#duplicatesScanButton').click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('#duplicatesList .duplicate-group').length > 0,
+    null,
+    { timeout: 60000 },
+  );
+  await page.waitForFunction(
+    () => !document.querySelector('#duplicatesScanButton').disabled,
+    null,
+    { timeout: 60000 },
+  );
+
+  const exactGroup = page
+    .locator('.duplicate-group')
+    .filter({ has: page.locator('.duplicate-group-head', { hasText: '完全相同' }) })
+    .filter({ hasText: 'dup-a.jpg' });
+  assert.equal(await exactGroup.count(), 1, 'the identical pair shares one exact group');
+  assert.equal(await exactGroup.locator('.duplicate-row').count(), 2);
+  assert.match(await exactGroup.locator('.duplicate-group-head').textContent(), /完全相同 × 2/);
+  assert.match(await exactGroup.locator('.duplicate-group-head').textContent(), /可省/);
+
+  const similarGroup = page
+    .locator('.duplicate-group')
+    .filter({ has: page.locator('.duplicate-group-head', { hasText: '视觉相似' }) })
+    .filter({ hasText: 'similar.jpg' });
+  assert.ok((await similarGroup.count()) > 0, 'the re-encoded copy shows up as similar');
+
+  step('duplicates: hiding removes the card from the gallery and can be restored');
+  await exactGroup.locator('.duplicate-row', { hasText: 'dup-b.jpg' }).locator('.duplicate-toggle').click();
+  await page.waitForTimeout(400);
+  assert.equal(await page.locator('.photo-card').count(), cardsBeforeHiding - 1);
+  assert.match(await page.locator('#duplicatesRestoreButton').textContent(), /恢复隐藏（1）/);
+
+  await page.locator('#duplicatesRestoreButton').click();
+  await page.waitForTimeout(500);
+  assert.equal(await page.locator('.photo-card').count(), cardsBeforeHiding);
+  assert.equal(await page.locator('#duplicatesRestoreButton').isVisible(), false);
+
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+  assert.equal(await page.locator('#duplicatesDialog').evaluate((node) => node.open), false);
 }
