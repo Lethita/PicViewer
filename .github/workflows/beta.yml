@@ -1,0 +1,68 @@
+name: Build beta
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: beta-release
+  cancel-in-progress: true
+
+jobs:
+  build-beta:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.19.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Tauri CLI
+        run: pnpm install --frozen-lockfile
+
+      - name: Remove the previous beta release and tag
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            try {
+              const { data } = await github.rest.repos.getReleaseByTag({ owner, repo, tag: 'beta' });
+              await github.rest.repos.deleteRelease({ owner, repo, release_id: data.id });
+            } catch (error) {
+              // No previous beta release.
+            }
+            try {
+              await github.rest.git.deleteRef({ owner, repo, ref: 'tags/beta' });
+            } catch (error) {
+              // Tag already gone.
+            }
+
+      - name: Publish beta
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: --bundles nsis,msi
+          tagName: beta
+          releaseName: PicViewer Beta (dev)
+          prerelease: true
+          releaseDraft: false
+          generateReleaseNotes: true
+          releaseAssetNamePattern: PicViewer-[version]-beta-windows-[arch][setup][ext]

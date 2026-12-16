@@ -8,7 +8,7 @@ A local masonry image browser built with Tauri. Create multiple galleries, link 
 
 ## Start
 
-Download stable builds from [GitHub Releases](https://github.com/Lethita/PicViewer/releases); the NSIS `.exe` installer is recommended. Pushing a `v*` tag that matches the app version makes GitHub Actions build and publish the installers automatically.
+Download stable builds from [GitHub Releases](https://github.com/Lethita/PicViewer/releases); the NSIS `.exe` installer is recommended. Every push to `dev` refreshes a pre-release tagged `beta` with `-beta-` installer names, so unfinished work can be tried without waiting for a version tag. Pushing a `v*` tag that matches the app version makes GitHub Actions build and publish the installers automatically.
 
 To run from source without building the desktop app, any platform can start the bundled static server:
 
