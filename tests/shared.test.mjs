@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { readFileSync } from 'node:fs';
+
+import { devVersion } from '../scripts/dev-version.mjs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -267,4 +269,11 @@ test('groupSimilarImages clusters close dHashes with guards', () => {
   const firstBandDiffers = { key: 'h', ...base, dhash: '1123456789abcdef' };
   const banded = groupSimilarImages([{ key: 'a', ...base }, firstBandDiffers]);
   assert.equal(banded.length, 1, 'band indexing finds near duplicates in the first band');
+});
+
+test('devVersion bumps the patch and appends -dev', () => {
+  assert.equal(devVersion('0.0.2'), '0.0.3-dev');
+  assert.equal(devVersion('1.2.9'), '1.2.10-dev');
+  assert.equal(devVersion('0.0.3-dev'), '0.0.3-dev', 'an existing suffix is left alone');
+  assert.equal(devVersion('0.1.0-rc1'), '0.1.0-rc1');
 });

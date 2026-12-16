@@ -8,7 +8,7 @@
 
 ## 启动
 
-正式版本可从 [GitHub Releases](https://github.com/Lethita/PicViewer/releases) 下载，推荐使用 NSIS `.exe` 安装包。每次推送到 `dev` 都会刷新一个 `beta` 预发布包（安装包名带 `-beta-`），想提前试用未发布改动可以直接下载它。推送与应用版本一致的 `v*` 标签时，GitHub Actions 会自动构建并发布安装包。
+正式版本可从 [GitHub Releases](https://github.com/Lethita/PicViewer/releases) 下载，推荐使用 NSIS `.exe` 安装包。每次推送到 `dev` 都会刷新一个 `beta` 预发布包：版本号是下一个补丁号加 `-dev`（如 `PicViewer-0.0.3-dev-windows-x64-setup.exe`，仅 NSIS），想提前试用未发布改动可以直接下载它。推送与应用版本一致的 `v*` 标签时，GitHub Actions 会自动构建并发布安装包。
 
 不想构建桌面端时，任何平台都可以直接启动内置静态服务：
 

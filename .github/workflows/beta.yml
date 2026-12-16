@@ -37,6 +37,12 @@ jobs:
       - name: Install Tauri CLI
         run: pnpm install --frozen-lockfile
 
+      - name: Set dev version (next patch, -dev)
+        run: node scripts/dev-version.mjs
+
+      - name: Show version
+        run: node -p "require('./src-tauri/tauri.conf.json').version"
+
       - name: Remove the previous beta release and tag
         uses: actions/github-script@v7
         with:
@@ -59,10 +65,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          args: --bundles nsis,msi
+          # MSI rejects non-numeric pre-release versions (tauri-bundler), so the
+          # beta ships the NSIS installer only; stable releases keep both.
+          args: --bundles nsis
           tagName: beta
           releaseName: PicViewer Beta (dev)
           prerelease: true
           releaseDraft: false
           generateReleaseNotes: true
-          releaseAssetNamePattern: PicViewer-[version]-beta-windows-[arch][setup][ext]
+          releaseAssetNamePattern: PicViewer-[version]-windows-[arch][setup][ext]
