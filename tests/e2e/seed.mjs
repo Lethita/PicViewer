@@ -79,6 +79,47 @@ export async function seedGallery(page, options = {}) {
   );
 }
 
+/**
+ * Records a tiny WebM into an OPFS folder using MediaRecorder (no binary
+ * fixture in the repo; Chrome can encode VP8 in headless mode).
+ */
+export async function addTestVideo(page, { folderName = 'travel', name = 'clip.webm', milliseconds = 700 } = {}) {
+  await page.evaluate(
+    async ({ folderName, name, milliseconds }) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 320;
+      canvas.height = 180;
+      const context = canvas.getContext('2d');
+      let tick = 0;
+      const timer = setInterval(() => {
+        tick += 24;
+        context.fillStyle = `hsl(${tick % 360}, 70%, 50%)`;
+        context.fillRect(0, 0, canvas.width, canvas.height);
+      }, 33);
+
+      const mimeType = ['video/webm;codecs=vp8', 'video/webm'].find((type) => MediaRecorder.isTypeSupported(type));
+      const recorder = new MediaRecorder(canvas.captureStream(30), { mimeType });
+      const chunks = [];
+      recorder.ondataavailable = (event) => event.data.size && chunks.push(event.data);
+      recorder.start();
+      await new Promise((resolve) => setTimeout(resolve, milliseconds));
+      await new Promise((resolve) => {
+        recorder.onstop = resolve;
+        recorder.stop();
+      });
+      clearInterval(timer);
+
+      const root = await navigator.storage.getDirectory();
+      const folder = await root.getDirectoryHandle(folderName, { create: true });
+      const handle = await folder.getFileHandle(name, { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(new Blob(chunks, { type: mimeType }));
+      await writable.close();
+    },
+    { folderName, name, milliseconds },
+  );
+}
+
 /** Thumbnail cache facts: tiers, byte budget bookkeeping and stored dimensions. */
 export function thumbnailCacheInfo(page) {
   return page.evaluate(async () => {

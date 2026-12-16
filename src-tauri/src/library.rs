@@ -19,8 +19,10 @@ use tauri::ipc::Response;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
-/// Extensions the gallery accepts. They match `IMAGE_EXTENSIONS` in shared.js.
+/// Media extensions the gallery accepts. Keep in sync with `IMAGE_EXTENSIONS`
+/// and `VIDEO_EXTENSIONS` in shared.js (a unit test checks both sides).
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "svg"];
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "webm", "mkv", "avi"];
 
 /// Thumbnails are rendered in Rust, so the size classes are shared with the
 /// web build (see `THUMBNAIL_TIERS` in shared.js).
@@ -47,6 +49,8 @@ pub struct LibraryState {
 #[derive(Serialize)]
 pub struct ImageEntry {
     pub name: String,
+    /// "image" or "video"; the web layer skips image decoding for videos.
+    pub kind: String,
     /// Path relative to the scanned folder, used as a stable cache key.
     pub relative: String,
     /// Absolute path, handed to the asset protocol / thumbnail renderer.
@@ -67,10 +71,19 @@ struct ScanProgress {
     found: usize,
 }
 
-fn is_image(name: &str) -> bool {
-    match name.rsplit_once('.') {
-        Some((stem, extension)) => !stem.is_empty() && IMAGE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()),
-        None => false,
+/// Mirrors `mediaKindFor` in shared.js.
+fn media_kind(name: &str) -> Option<&'static str> {
+    let (stem, extension) = name.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    let extension = extension.to_ascii_lowercase();
+    if IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+        Some("image")
+    } else if VIDEO_EXTENSIONS.contains(&extension.as_str()) {
+        Some("video")
+    } else {
+        None
     }
 }
 
@@ -123,9 +136,9 @@ pub fn scan_folder(app: AppHandle, path: String) -> Result<ScanResult, String> {
                 continue;
             }
             let file_name = item.file_name().to_string_lossy().to_string();
-            if !is_image(&file_name) {
+            let Some(kind) = media_kind(&file_name) else {
                 continue;
-            }
+            };
             let file_path = item.path();
             let relative = file_path
                 .strip_prefix(&root)
@@ -137,6 +150,7 @@ pub fn scan_folder(app: AppHandle, path: String) -> Result<ScanResult, String> {
             };
             entries.push(ImageEntry {
                 name: file_name,
+                kind: kind.to_string(),
                 relative,
                 path: file_path.to_string_lossy().to_string(),
                 size,
@@ -208,6 +222,50 @@ fn render_thumbnail(path: &Path, width: u32) -> Result<(Vec<u8>, u32, u32), Stri
     Ok((jpeg, natural_width, natural_height))
 }
 
+/// Renders a first-frame poster for a video. Uses `ffmpeg` when it is installed;
+/// otherwise the web layer keeps the placeholder card (the video still plays).
+#[tauri::command(async)]
+pub fn video_poster(path: String, width: u32) -> Result<Response, String> {
+    let width = width.clamp(MIN_THUMBNAIL_WIDTH, MAX_THUMBNAIL_WIDTH);
+    let jpeg = ffmpeg_poster(Path::new(&path), width)?;
+    let poster = image::load_from_memory(&jpeg).map_err(|error| error.to_string())?;
+    let mut payload = Vec::with_capacity(8 + jpeg.len());
+    payload.extend_from_slice(&poster.width().to_le_bytes());
+    payload.extend_from_slice(&poster.height().to_le_bytes());
+    payload.extend_from_slice(&jpeg);
+    Ok(Response::new(payload))
+}
+
+fn ffmpeg_poster(path: &Path, width: u32) -> Result<Vec<u8>, String> {
+    // Grab a frame slightly into the clip (avoids black intro frames), falling
+    // back to the very first frame for very short videos.
+    for seek in ["0.5", "0"] {
+        let mut command = std::process::Command::new("ffmpeg");
+        command.args(["-v", "error", "-ss", seek, "-i"]).arg(path).args([
+            "-frames:v",
+            "1",
+            "-vf",
+            &format!("scale={width}:-2"),
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-",
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = command.output().map_err(|error| format!("ffmpeg unavailable: {error}"))?;
+        if output.status.success() && !output.stdout.is_empty() {
+            return Ok(output.stdout);
+        }
+    }
+    Err("ffmpeg could not extract a poster frame".to_string())
+}
+
 /// Native folder picker. Returns an absolute path, so the web layer never has
 /// to ask the browser for permission again.
 #[tauri::command]
@@ -270,9 +328,9 @@ pub fn unwatch_folder(state: State<'_, LibraryState>, path: String) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::{is_image, render_thumbnail};
+    use super::{ffmpeg_poster, media_kind, render_thumbnail};
     use image::{Rgb, RgbImage};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn temp_png(width: u32, height: u32) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -288,20 +346,34 @@ mod tests {
     }
 
     #[test]
-    fn accepts_known_extensions_case_insensitively() {
-        assert!(is_image("a.JPG"));
-        assert!(is_image("a.webp"));
-        assert!(is_image("a.svg"));
+    fn classifies_images_case_insensitively() {
+        assert_eq!(media_kind("a.JPG"), Some("image"));
+        assert_eq!(media_kind("a.webp"), Some("image"));
+        assert_eq!(media_kind("a.svg"), Some("image"));
+    }
+
+    #[test]
+    fn classifies_videos() {
+        assert_eq!(media_kind("clip.mp4"), Some("video"));
+        assert_eq!(media_kind("CLIP.MOV"), Some("video"));
+        assert_eq!(media_kind("a.webm"), Some("video"));
+        assert_eq!(media_kind("a.mkv"), Some("video"));
     }
 
     #[test]
     fn rejects_other_files() {
-        assert!(!is_image("a.txt"));
-        assert!(!is_image("archive.tar.gz"));
-        assert!(!is_image(".gitignore"));
-        assert!(!is_image("no-extension"));
-        assert!(!is_image(""));
-        assert!(!is_image(".jpg"));
+        assert_eq!(media_kind("a.txt"), None);
+        assert_eq!(media_kind("archive.tar.gz"), None);
+        assert_eq!(media_kind(".gitignore"), None);
+        assert_eq!(media_kind("no-extension"), None);
+        assert_eq!(media_kind(""), None);
+        assert_eq!(media_kind(".jpg"), None);
+    }
+
+    #[test]
+    fn video_poster_fails_cleanly_for_a_missing_file() {
+        let error = ffmpeg_poster(Path::new("/nonexistent/picviewer-clip.mp4"), 320).unwrap_err();
+        assert!(!error.is_empty());
     }
 
     #[test]

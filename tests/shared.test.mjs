@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 import {
+  IMAGE_EXTENSIONS,
+  VIDEO_EXTENSIONS,
   cacheKeyFor,
   clamp,
   columnCountFor,
+  formatDuration,
   isImageName,
+  isMediaName,
+  mediaKindFor,
   planThumbnailEvictions,
   sameImageSet,
   shortestColumn,
@@ -13,6 +22,42 @@ import {
   thumbKeyFor,
   thumbnailWidthFor,
 } from '../shared.js';
+
+const projectRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+
+test('mediaKindFor classifies images, videos and everything else', () => {
+  assert.equal(mediaKindFor('a.JPG'), 'image');
+  assert.equal(mediaKindFor('anim.svg'), 'image');
+  assert.equal(mediaKindFor('clip.mp4'), 'video');
+  assert.equal(mediaKindFor('CLIP.MOV'), 'video');
+  assert.equal(mediaKindFor('a.webm'), 'video');
+  assert.equal(mediaKindFor('notes.txt'), null);
+  assert.equal(mediaKindFor('a.webp'), 'image');
+  assert.equal(isMediaName('clip.mkv'), true);
+  assert.equal(isImageName('clip.mkv'), false);
+});
+
+test('the Rust extension lists stay in sync with shared.js', () => {
+  const rust = readFileSync(join(projectRoot, 'src-tauri/src/library.rs'), 'utf8');
+  const parse = (name) => {
+    const match = new RegExp(`const ${name}: &\\[&str\\] = &\\[([^\\]]*)\\]`).exec(rust);
+    assert.ok(match, `${name} not found in library.rs`);
+    return (match[1].match(/"([^"]+)"/g) || []).map((value) => value.slice(1, -1)).sort();
+  };
+  assert.deepEqual(parse('IMAGE_EXTENSIONS'), [...IMAGE_EXTENSIONS].sort());
+  assert.deepEqual(parse('VIDEO_EXTENSIONS'), [...VIDEO_EXTENSIONS].sort());
+});
+
+test('formatDuration renders m:ss and h:mm:ss', () => {
+  assert.equal(formatDuration(0), '');
+  assert.equal(formatDuration(Number.NaN), '');
+  assert.equal(formatDuration(-5), '');
+  assert.equal(formatDuration(0.4), '0:01');
+  assert.equal(formatDuration(59.4), '0:59');
+  assert.equal(formatDuration(90), '1:30');
+  assert.equal(formatDuration(3600), '1:00:00');
+  assert.equal(formatDuration(3725), '1:02:05');
+});
 
 test('isImageName handles supported extensions case-insensitively', () => {
   assert.equal(isImageName('a.JPG'), true);

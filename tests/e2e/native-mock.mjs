@@ -9,12 +9,13 @@
 
 import assert from 'node:assert/strict';
 
-import { seedGallery, thumbnailCacheInfo } from './seed.mjs';
+import { addTestVideo, seedGallery, thumbnailCacheInfo } from './seed.mjs';
 
 /** Installs the mock before any page script runs. */
 export async function installNativeMock(page) {
   await page.addInitScript(() => {
     const IMAGE = /\.(jpe?g|png|gif|webp|bmp|avif|svg)$/i;
+    const VIDEO = /\.(mp4|m4v|mov|webm|mkv|avi)$/i;
     const files = new Map(); // absolute mock path -> File
     const blobUrls = new Map();
     const listeners = new Map();
@@ -57,12 +58,14 @@ export async function installNativeMock(page) {
                 await walk(entry, `${prefix}${name}/`);
                 continue;
               }
-              if (!IMAGE.test(name)) continue;
+              const kind = IMAGE.test(name) ? 'image' : VIDEO.test(name) ? 'video' : null;
+              if (!kind) continue;
               const file = await entry.getFile();
               const path = `${args.path}/${prefix}${name}`;
               files.set(path, file);
               entries.push({
                 name,
+                kind,
                 relative: `${prefix}${name}`,
                 path,
                 size: file.size,
@@ -93,6 +96,10 @@ export async function installNativeMock(page) {
           payload.set(new Uint8Array(await blob.arrayBuffer()), 8);
           return payload.buffer;
         }
+        case 'video_poster':
+          // Mirrors a machine without ffmpeg: the web layer must fall back to
+          // the placeholder card and still play the clip in the lightbox.
+          throw new Error('ffmpeg unavailable');
         case 'allow_folder':
         case 'watch_folder':
         case 'unwatch_folder':
@@ -296,4 +303,56 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   const after = await page.evaluate(() => window.__mockCalls.length);
   assert.ok(after > before, 'a watcher event must trigger a rescan');
   log('  gallery picked up the new file without a manual refresh');
+
+  step('native: video folder (placeholder poster, playback through the asset URL)');
+  await addTestVideo(page, { folderName: 'clips', name: 'clip.webm' });
+  await page.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('shiguang-db');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('sources', 'readwrite');
+      tx.objectStore('sources').put({
+        id: 'clips-dir',
+        galleryId: 'default',
+        kind: 'path',
+        name: 'clips',
+        path: '/mock/clips',
+        enabled: true,
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  });
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('.photo-card.is-video.is-loaded', { timeout: 30000 });
+  await page.waitForTimeout(500);
+
+  assert.equal(await page.locator('.photo-card.is-video').count(), 1);
+  const videoCard = page.locator('.photo-card.is-video');
+  assert.equal(await videoCard.evaluate((node) => node.classList.contains('is-placeholder')), true, 'no ffmpeg means a placeholder');
+  assert.equal(await videoCard.locator('.video-play').isVisible(), true);
+  await page.waitForFunction(
+    () => /\d+:\d{2}/.test(document.querySelector('.photo-card.is-video .video-duration')?.textContent || ''),
+    null,
+    { timeout: 15000 },
+  );
+  assert.match(await page.locator('#imageCount').textContent(), /1 个视频/);
+
+  await videoCard.click();
+  await page.waitForSelector('#lightbox[open]');
+  await page.waitForFunction(
+    () => {
+      const video = document.querySelector('#lightboxVideo');
+      return video && !video.hidden && video.readyState >= 1 && video.duration > 0;
+    },
+    null,
+    { timeout: 10000 },
+  );
+  assert.equal(await page.locator('#zoomIn').isDisabled(), true);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+  assert.equal(await page.locator('#lightboxVideo').evaluate((node) => node.getAttribute('src')), null);
 }

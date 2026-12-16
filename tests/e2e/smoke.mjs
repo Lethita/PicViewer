@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 
-import { indexKeys, seedGallery, thumbnailCacheInfo } from './seed.mjs';
+import { addTestVideo, indexKeys, seedGallery, thumbnailCacheInfo } from './seed.mjs';
 
 const IMAGE_COUNT = 11; // 10 root images + 1 nested, `notes.txt` ignored
 
@@ -196,4 +196,59 @@ export async function runSmoke(page, { log = console.log } = {}) {
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('favorites') || '[]').length), 0);
   assert.deepEqual(await indexKeys(page), []);
   assert.equal((await thumbnailCacheInfo(page)).count, 0);
+
+  // --------------------------------------------------------------- videos --
+  step('video: detected as media, placeholder/poster card and duration badge');
+  await seedGallery(page, { perFolder: 10 });
+  await addTestVideo(page, { folderName: 'travel' });
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('.photo-card.is-video.is-loaded', { timeout: 30000 });
+  await page.waitForTimeout(600);
+
+  assert.equal(await page.locator('.photo-card.is-video').count(), 1);
+  assert.equal(await page.locator('.photo-card').count(), 12);
+  assert.match(await page.locator('#imageCount').textContent(), /11 张图片 · 1 个视频/);
+  assert.equal(await page.locator('.photo-card.is-video .video-play').isVisible(), true);
+  await page.waitForFunction(
+    () => /\d+:\d{2}/.test(document.querySelector('.photo-card.is-video .video-duration')?.textContent || ''),
+    null,
+    { timeout: 15000 },
+  );
+  // The browser build draws a poster frame from the File with canvas.
+  await page.waitForFunction(() => {
+    const card = document.querySelector('.photo-card.is-video');
+    return card && !card.classList.contains('is-placeholder') && card.classList.contains('is-loaded');
+  }, null, { timeout: 15000 });
+
+  step('video: lightbox plays it and releases the decoder on close');
+  await page.locator('.photo-card.is-video').click();
+  await page.waitForSelector('#lightbox[open]');
+  await page.waitForFunction(
+    () => {
+      const video = document.querySelector('#lightboxVideo');
+      return video && !video.hidden && video.readyState >= 1 && video.duration > 0;
+    },
+    null,
+    { timeout: 10000 },
+  );
+  assert.equal(await page.locator('#lightboxImage').evaluate((node) => node.hidden), true, 'the image element hides for videos');
+  assert.equal(await page.locator('#zoomIn').isDisabled(), true, 'zoom does not apply to videos');
+  assert.match(await page.locator('#lightboxVideo').getAttribute('src'), /^blob:/);
+
+  await page.locator('#lightboxVideo').evaluate((node) => node.pause());
+  await page.keyboard.press(' ');
+  await page.waitForTimeout(400);
+  const played = await page.locator('#lightboxVideo').evaluate((node) => ({ paused: node.paused, time: node.currentTime }));
+  assert.equal(played.paused, false, 'space starts playback');
+  assert.ok(played.time > 0, 'playback advances');
+  await page.keyboard.press(' ');
+  await page.waitForTimeout(150);
+  assert.equal(await page.locator('#lightboxVideo').evaluate((node) => node.paused), true, 'space pauses playback');
+
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(250);
+  const released = await page.locator('#lightboxVideo').evaluate((node) => ({ src: node.getAttribute('src'), hidden: node.hidden }));
+  assert.equal(released.src, null, 'closing drops the video source');
+  assert.equal(released.hidden, true);
+  assert.equal(await page.locator('#lightboxImage').evaluate((node) => node.hidden), false);
 }

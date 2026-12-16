@@ -22,8 +22,9 @@ export const messages = {
     reconnectButton: '重新连接目录',
     needReconnect: '目录需要重新连接',
     none: '尚未添加图片',
-    imageCount: (directories, images) => `${directories} 个目录 · ${images} 张图片`,
-    indexing: (found) => `正在索引 · 已发现 ${found} 张图片`,
+    imageCount: (directories, images, videos) =>
+      videos ? `${directories} 个目录 · ${images} 张图片 · ${videos} 个视频` : `${directories} 个目录 · ${images} 张图片`,
+    indexing: (found) => `正在索引 · 已发现 ${found} 个文件`,
     permission: '需要重新授权',
     folderUnavailable: '目录无法访问，可能已被删除或磁盘未挂载',
     emptyFolder: '这些目录里还没有图片',
@@ -79,8 +80,9 @@ export const messages = {
     reconnectButton: 'Reconnect folders',
     needReconnect: 'Folders need reconnecting',
     none: 'No images added',
-    imageCount: (directories, images) => `${directories} folders · ${images} images`,
-    indexing: (found) => `Indexing · ${found} images found`,
+    imageCount: (directories, images, videos) =>
+      videos ? `${directories} folders · ${images} images · ${videos} videos` : `${directories} folders · ${images} images`,
+    indexing: (found) => `Indexing · ${found} files found`,
     permission: 'Permission required',
     folderUnavailable: 'Folder is unavailable — it may have been deleted or unmounted',
     emptyFolder: 'No images in these folders',

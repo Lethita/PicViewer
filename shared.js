@@ -2,12 +2,41 @@
 // Keep this file free of DOM / IndexedDB access.
 
 export const IMAGE_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif', 'svg']);
+export const VIDEO_EXTENSIONS = new Set(['mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi']);
+
+/**
+ * Classifies a file name. Keep these tables in sync with `src-tauri/src/library.rs`
+ * (a unit test checks the two lists match).
+ * @returns {'image' | 'video' | null}
+ */
+export function mediaKindFor(name) {
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0) return null;
+  const extension = name.slice(dot + 1).toLowerCase();
+  if (IMAGE_EXTENSIONS.has(extension)) return 'image';
+  if (VIDEO_EXTENSIONS.has(extension)) return 'video';
+  return null;
+}
 
 /** @param {string} name */
 export function isImageName(name) {
-  const dot = name.lastIndexOf('.');
-  if (dot <= 0) return false;
-  return IMAGE_EXTENSIONS.has(name.slice(dot + 1).toLowerCase());
+  return mediaKindFor(name) === 'image';
+}
+
+/** @param {string} name */
+export function isMediaName(name) {
+  return mediaKindFor(name) !== null;
+}
+
+/** `90` -> `1:30`, `3600` -> `1:00:00`, invalid input -> `''`. */
+export function formatDuration(seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  const total = Math.max(1, Math.round(seconds));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const pad = (value) => String(value).padStart(2, '0');
+  return hours > 0 ? `${hours}:${pad(minutes)}:${pad(secs)}` : `${minutes}:${pad(secs)}`;
 }
 
 /** Fisher–Yates. Returns a new array, never mutates the input. */

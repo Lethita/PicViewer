@@ -18,6 +18,7 @@ fn main() {
             library::pick_folder,
             library::scan_folder,
             library::make_thumbnail,
+            library::video_poster,
             library::allow_folder,
             library::watch_folder,
             library::unwatch_folder,

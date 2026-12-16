@@ -2,7 +2,7 @@
 // Runs off the main thread in `scan-worker.js` so large folders no longer jank
 // the UI, and is imported directly when module workers are unavailable.
 
-import { isImageName } from './shared.js';
+import { mediaKindFor } from './shared.js';
 
 const DIRECTORY_BATCH = 6;
 const METADATA_CHUNK = 32;
@@ -26,8 +26,9 @@ export async function scanHandle(handle, { onProgress } = {}) {
               subdirectories.push({ handle: entry, relativePath: `${node.relativePath}${name}/` });
               continue;
             }
-            if (!isImageName(name)) continue;
-            entries.push({ name, relativePath: `${node.relativePath}${name}`, handle: entry });
+            const kind = mediaKindFor(name);
+            if (!kind) continue;
+            entries.push({ name, relativePath: `${node.relativePath}${name}`, handle: entry, kind });
             if (onProgress && entries.length % 50 === 0) onProgress(entries.length);
           }
         } catch {

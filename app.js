@@ -2,6 +2,7 @@ import {
   cacheKeyFor,
   clamp,
   columnCountFor,
+  formatDuration,
   planThumbnailEvictions,
   sameImageSet,
   shortestColumn,
@@ -102,6 +103,7 @@ const elements = {
   directoryList: $('#directoryList'),
   lightbox: $('#lightbox'),
   lightboxImage: $('#lightboxImage'),
+  lightboxVideo: $('#lightboxVideo'),
   lightboxCaption: $('#lightboxCaption'),
   previousImage: $('#previousImage'),
   nextImage: $('#nextImage'),
@@ -354,7 +356,7 @@ async function trimThumbnailCache() {
 
 // The index is sharded so a 20k image folder never becomes one multi-megabyte
 // IndexedDB value that has to be cloned in a single hit on startup.
-const INDEX_VERSION = 2;
+const INDEX_VERSION = 3;
 const INDEX_CHUNK_SIZE = 1000;
 
 const indexChunkKey = (directoryId, chunk) => `${directoryId}#${String(chunk).padStart(4, '0')}`;
@@ -383,7 +385,13 @@ async function readCachedIndex(directory) {
 }
 
 async function writeCachedIndex(directory, entries) {
-  const records = entries.map(({ name, relativePath, size, lastModified }) => ({ name, relativePath, size, lastModified }));
+  const records = entries.map(({ name, relativePath, size, lastModified, kind }) => ({
+    name,
+    relativePath,
+    size,
+    lastModified,
+    kind: kind || 'image',
+  }));
   const chunks = [];
   for (let start = 0; start < records.length; start += INDEX_CHUNK_SIZE) {
     chunks.push(records.slice(start, start + INDEX_CHUNK_SIZE));
@@ -649,6 +657,7 @@ function buildImages(directory, entries) {
     const image = {
       key: `${directory.id}:${entry.relativePath}`,
       name: entry.name,
+      kind: entry.kind || 'image',
       relativePath: entry.relativePath,
       path: `${directory.name}/${entry.relativePath}`,
       size: entry.size || 0,
@@ -894,8 +903,9 @@ function renderShell() {
   elements.galleryAddButton.textContent = needsPermission ? t('reconnectButton') : t('select');
   elements.shuffleButton.disabled = !hasImages;
   elements.favoriteFilter.disabled = !hasImages;
+  const videoCount = state.images.reduce((total, image) => total + (image.kind === 'video' ? 1 : 0), 0);
   elements.imageCount.textContent = hasImages
-    ? t('imageCount')(enabledDirectories, state.images.length)
+    ? t('imageCount')(enabledDirectories, state.images.length - videoCount, videoCount)
     : hasDirectories
       ? t('needReconnect')
       : t('none');
@@ -1083,9 +1093,10 @@ function renderDirectories() {
 /* -------------------------------------------------------------------------- */
 
 function createCard(image, index) {
+  const isVideo = image.kind === 'video';
   const card = document.createElement('button');
   card.type = 'button';
-  card.className = 'photo-card';
+  card.className = `photo-card${isVideo ? ' is-video' : ''}`;
   card.dataset.index = String(index);
   card.dataset.estimatedHeight = String(DEFAULT_CARD_HEIGHT);
   card.setAttribute('aria-label', image.name);
@@ -1104,6 +1115,17 @@ function createCard(image, index) {
 
   shell.append(img, mark);
 
+  if (isVideo) {
+    const play = document.createElement('span');
+    play.className = 'video-play';
+    play.setAttribute('aria-hidden', 'true');
+    play.textContent = '\u25B6';
+    const duration = document.createElement('span');
+    duration.className = 'video-duration';
+    shell.append(play, duration);
+    if (image.duration) duration.textContent = formatDuration(image.duration);
+  }
+
   const meta = document.createElement('span');
   meta.className = 'photo-meta';
   meta.textContent = image.name;
@@ -1116,13 +1138,13 @@ function createCard(image, index) {
   return card;
 }
 
-function applyAspect(image, card) {
-  if (!image.width || !image.height) return;
+function applyAspect(image, card, width = image.width, height = image.height) {
+  if (!width || !height) return;
   const shell = card.querySelector('.image-shell');
-  if (shell) shell.style.aspectRatio = `${image.width} / ${image.height}`;
+  if (shell) shell.style.aspectRatio = `${width} / ${height}`;
   const column = card.parentElement;
   if (!column || !column.classList.contains('gallery-column')) return;
-  const estimated = Math.max(80, ((card.clientWidth || image.width || 320) * image.height) / image.width);
+  const estimated = Math.max(80, ((card.clientWidth || width || 320) * height) / width);
   column.dataset.height = String(
     Number(column.dataset.height || 0) - Number(card.dataset.estimatedHeight || DEFAULT_CARD_HEIGHT) + estimated,
   );
@@ -1300,9 +1322,158 @@ function isLoadedThumb(image) {
   return Boolean(image.thumb && objectUrls.has(image.thumb.key));
 }
 
+/** Placeholder aspect ratio used until a poster frame exists. */
+const VIDEO_PLACEHOLDER_ASPECT = [16, 9];
+
+function setDurationBadge(card, seconds) {
+  const badge = card.querySelector('.video-duration');
+  if (badge) badge.textContent = formatDuration(seconds);
+}
+
+/** URL for a video source: asset protocol on desktop, blob URL in the browser. */
+async function videoSourceFor(image) {
+  if (image.absolutePath) return { url: native.fileUrl(image.absolutePath), cleanup: () => {} };
+  const file = await fileFor(image).catch(() => null);
+  if (!file) return null;
+  const url = URL.createObjectURL(file);
+  return { url, cleanup: () => URL.revokeObjectURL(url) };
+}
+
+/** Reads the duration from metadata only (no decoding of the whole clip). */
+async function readVideoDuration(image) {
+  const source = await videoSourceFor(image);
+  if (!source) return null;
+  const video = document.createElement('video');
+  video.preload = 'metadata';
+  video.muted = true;
+  try {
+    return await new Promise((resolve) => {
+      const finish = (value) => {
+        video.removeAttribute('src');
+        video.load();
+        resolve(value);
+      };
+      video.addEventListener('loadedmetadata', () => finish(video.duration), { once: true });
+      video.addEventListener('error', () => finish(null), { once: true });
+      video.src = source.url;
+    });
+  } finally {
+    source.cleanup();
+  }
+}
+
+function queueVideoDuration(image, card) {
+  if (Number.isFinite(image.duration) && image.duration > 0) {
+    setDurationBadge(card, image.duration);
+    return;
+  }
+  if (image.durationLoading) return;
+  image.durationLoading = true;
+  readVideoDuration(image)
+    .then((duration) => {
+      image.durationLoading = false;
+      if (!Number.isFinite(duration) || duration <= 0) return;
+      image.duration = duration;
+      // A later render reads image.duration when it builds the card.
+      if (card.isConnected) setDurationBadge(card, duration);
+    })
+    .catch(() => {
+      image.durationLoading = false;
+    });
+}
+
+/** Draws a poster frame from a File (browser build: blob URLs are same-origin). */
+async function videoPosterFromFile(file, width) {
+  const url = URL.createObjectURL(file);
+  const video = document.createElement('video');
+  video.preload = 'auto';
+  video.muted = true;
+  video.playsInline = true;
+  try {
+    await new Promise((resolve, reject) => {
+      video.addEventListener('loadeddata', resolve, { once: true });
+      video.addEventListener('error', () => reject(new Error('video decode failed')), { once: true });
+      video.src = url;
+    });
+    if (video.videoWidth === 0) return null;
+    if (Number.isFinite(video.duration) && video.duration > 0.5) {
+      await new Promise((resolve) => {
+        video.addEventListener('seeked', resolve, { once: true });
+        video.currentTime = Math.min(0.5, video.duration / 2);
+      });
+    }
+    const scale = Math.min(1, width / video.videoWidth);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+    canvas.width = 1;
+    canvas.height = 1;
+    if (!blob) return null;
+    return { blob, width: video.videoWidth, height: video.videoHeight };
+  } finally {
+    video.removeAttribute('src');
+    video.load();
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function loadVideoPreview({ image, card, version, width, thumbKey }) {
+  const reuse = objectUrlFor(thumbKey) ?? (isLoadedThumb(image) ? objectUrlFor(image.thumb.key) : null);
+  if (reuse) {
+    image.thumb = { key: thumbKey, url: reuse };
+    applyAspect(image, card);
+    paintCard(image, card, version, reuse);
+    queueVideoDuration(image, card);
+    return;
+  }
+
+  const cached = await getThumbnail(thumbKey);
+  if (!isLive(version, card)) return;
+  if (cached?.blob) {
+    image.width = cached.width;
+    image.height = cached.height;
+    applyAspect(image, card);
+    const url = rememberObjectUrl(thumbKey, URL.createObjectURL(cached.blob));
+    image.thumb = { key: thumbKey, url };
+    paintCard(image, card, version, url);
+    queueVideoDuration(image, card);
+    return;
+  }
+
+  let poster = null;
+  if (image.absolutePath) poster = await native.videoPoster(image.absolutePath, width).catch(() => null);
+  else {
+    const file = await fileFor(image).catch(() => null);
+    if (file) poster = await videoPosterFromFile(file, width).catch(() => null);
+  }
+  if (!isLive(version, card)) return;
+
+  if (poster) {
+    image.width = poster.width;
+    image.height = poster.height;
+    applyAspect(image, card);
+    const url = rememberObjectUrl(thumbKey, URL.createObjectURL(poster.blob));
+    image.thumb = { key: thumbKey, url };
+    paintCard(image, card, version, url);
+    putThumbnail(thumbKey, poster, width);
+  } else {
+    // No decoder available: placeholder card. The clip still plays in the lightbox.
+    applyAspect(image, card, VIDEO_PLACEHOLDER_ASPECT[0], VIDEO_PLACEHOLDER_ASPECT[1]);
+    card.classList.add('is-loaded', 'is-placeholder');
+  }
+  queueVideoDuration(image, card);
+}
+
 async function loadPreview({ image, card, version, width }) {
   if (!isLive(version, card)) return;
   const thumbKey = thumbKeyFor(image.cacheKey, width);
+
+  if (image.kind === 'video') {
+    await loadVideoPreview({ image, card, version, width, thumbKey });
+    return;
+  }
 
   // 1. already decoded this exact size
   const existing = objectUrlFor(thumbKey);
@@ -1413,6 +1584,7 @@ function applyZoom() {
 }
 
 function zoomBy(delta) {
+  if (elements.lightboxVideo && !elements.lightboxVideo.hidden) return;
   state.zoom = clamp(Number((state.zoom + delta).toFixed(2)), 0.5, 4);
   if (state.zoom <= 1) {
     state.panX = 0;
@@ -1436,10 +1608,35 @@ async function openLightbox(index) {
   state.panY = 0;
   if (state.lightboxUrl) URL.revokeObjectURL(state.lightboxUrl);
   state.lightboxUrl = null;
+  stopLightboxVideo();
+
+  const isVideo = image.kind === 'video';
+  elements.lightboxImage.hidden = isVideo;
+  elements.lightboxVideo.hidden = !isVideo;
+  elements.zoomIn.disabled = isVideo;
+  elements.zoomOut.disabled = isVideo;
 
   elements.lightboxCaption.textContent = formatCaption(image);
   updateFavoriteButton(image);
   applyZoom();
+
+  if (isVideo) {
+    if (!elements.lightbox.open) elements.lightbox.showModal();
+    if (image.absolutePath) {
+      elements.lightboxVideo.src = native.fileUrl(image.absolutePath);
+    } else {
+      const file = await fileFor(image).catch(() => null);
+      if (token !== lightboxToken) return;
+      if (!file) {
+        toast(t('imageUnreadable'));
+        return;
+      }
+      state.lightboxUrl = URL.createObjectURL(file);
+      elements.lightboxVideo.src = state.lightboxUrl;
+    }
+    elements.lightboxVideo.play().catch(() => {});
+    return;
+  }
 
   // Show the already-decoded thumbnail first so navigation feels instant.
   const previewUrl = isLoadedThumb(image) ? objectUrlFor(image.thumb.key) : null;
@@ -1473,8 +1670,19 @@ function moveLightbox(step) {
   openLightbox((state.activeIndex + step + state.shuffled.length) % state.shuffled.length);
 }
 
+function stopLightboxVideo() {
+  const video = elements.lightboxVideo;
+  if (!video) return;
+  video.pause();
+  video.removeAttribute('src');
+  video.load();
+}
+
 function closeLightbox() {
   lightboxToken += 1;
+  stopLightboxVideo();
+  elements.lightboxVideo.hidden = true;
+  elements.lightboxImage.hidden = false;
   if (state.lightboxUrl) URL.revokeObjectURL(state.lightboxUrl);
   state.lightboxUrl = null;
   elements.lightboxImage.removeAttribute('src');
@@ -1751,6 +1959,11 @@ document.addEventListener('keydown', (event) => {
   if (!elements.lightbox.open) return;
   if (event.key === 'ArrowLeft') moveLightbox(-1);
   else if (event.key === 'ArrowRight') moveLightbox(1);
+  else if (event.key === ' ' && !elements.lightboxVideo.hidden) {
+    event.preventDefault();
+    if (elements.lightboxVideo.paused) elements.lightboxVideo.play().catch(() => {});
+    else elements.lightboxVideo.pause();
+  }
   else if (event.key === '+' || event.key === '=') zoomBy(0.25);
   else if (event.key === '-') zoomBy(-0.25);
   else if (event.key === '0') {

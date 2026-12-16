@@ -13,7 +13,7 @@ self.onmessage = async ({ data }) => {
     self.postMessage({
       id,
       type: 'done',
-      entries: entries.map(({ name, relativePath, size, lastModified }) => ({ name, relativePath, size, lastModified })),
+      entries: entries.map(({ name, relativePath, size, lastModified, kind }) => ({ name, relativePath, size, lastModified, kind })),
     });
   } catch (error) {
     self.postMessage({ id, type: 'error', message: error?.message || String(error) });
