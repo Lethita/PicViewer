@@ -45,6 +45,7 @@ export async function scanFolder(path) {
     name: result.name || folderName(path),
     entries: (result.entries || []).map((entry) => ({
       name: entry.name,
+      kind: entry.kind || 'image',
       relativePath: entry.relative,
       absolutePath: entry.path,
       size: entry.size,
@@ -53,15 +54,35 @@ export async function scanFolder(path) {
   };
 }
 
-/** Renders a thumbnail in Rust; resolves to `{ blob, width, height }`. */
-export async function thumbnail(path, width) {
-  const buffer = toArrayBuffer(await invoke('make_thumbnail', { path, width }));
+/** Parses the `[width][height][jpeg]` payload shared with library.rs. */
+function decodeThumbnailPayload(payload) {
+  const buffer = toArrayBuffer(payload);
   const header = new DataView(buffer);
   return {
     blob: new Blob([new Uint8Array(buffer, THUMBNAIL_HEADER_BYTES)], { type: 'image/jpeg' }),
     width: header.getUint32(0, true),
     height: header.getUint32(4, true),
   };
+}
+
+/** Renders an image thumbnail in Rust; resolves to `{ blob, width, height }`. */
+export async function thumbnail(path, width) {
+  return decodeThumbnailPayload(await invoke('make_thumbnail', { path, width }));
+}
+
+/** Renders a video poster frame (needs ffmpeg on PATH); rejects otherwise. */
+export async function videoPoster(path, width) {
+  return decodeThumbnailPayload(await invoke('video_poster', { path, width }));
+}
+
+/** Content hashes (SHA-256 hex) for duplicate detection; `full = false` hashes the edges only. */
+export function hashFiles(paths, full) {
+  return invoke('hash_files', { paths, full });
+}
+
+/** Perceptual (difference) hashes; entries are `{ hash, width, height, flat }` or null. */
+export function dhashFiles(paths) {
+  return invoke('dhash_files', { paths });
 }
 
 /** `asset:` URL for an original file (scoped through `allow_folder`). */

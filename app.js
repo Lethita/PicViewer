@@ -2,10 +2,20 @@ import {
   cacheKeyFor,
   clamp,
   columnCountFor,
+  dhashFromGrid,
+  filterImages,
+  formatBytes,
+  formatDuration,
+  groupExactDuplicates,
+  groupSimilarImages,
+  hammingDistanceHex,
+  isFlatGrid,
   planThumbnailEvictions,
   sameImageSet,
   shortestColumn,
   shuffle,
+  sizeCollisions,
+  sortImages,
   thumbKeyFor,
   thumbnailWidthFor,
 } from './shared.js';
@@ -21,7 +31,7 @@ const OBJECT_URL_LIMIT = 600;
 const DEFAULT_CARD_HEIGHT = 160;
 const INDEX_STALE_AFTER = 6 * 60 * 60 * 1000;
 const DB_NAME = 'shiguang-db';
-const DB_VERSION = 5;
+const DB_VERSION = 7;
 
 /* -------------------------------------------------------------------------- */
 /* i18n                                                                       */
@@ -50,8 +60,12 @@ const state = {
   zoom: 1,
   panX: 0,
   panY: 0,
-  favorites: new Set(JSON.parse(localStorage.getItem('favorites') || '[]')),
-  favoritesOnly: false,
+  favorites: new Set(),
+  favoriteOrder: new Map(),
+  seen: new Set(),
+  hidden: new Set(JSON.parse(localStorage.getItem('hiddenKeys') || '[]')),
+  view: { query: '', kind: 'all', directoryId: 'all', favoritesOnly: false, unseenOnly: false, sort: 'random' },
+  slideshow: false,
 };
 
 /** directoryId -> images[] (in-memory scan cache, avoids rescanning on gallery switch) */
@@ -102,6 +116,7 @@ const elements = {
   directoryList: $('#directoryList'),
   lightbox: $('#lightbox'),
   lightboxImage: $('#lightboxImage'),
+  lightboxVideo: $('#lightboxVideo'),
   lightboxCaption: $('#lightboxCaption'),
   previousImage: $('#previousImage'),
   nextImage: $('#nextImage'),
@@ -111,8 +126,24 @@ const elements = {
   favoriteImage: $('#favoriteImage'),
   toast: $('#toast'),
   galleryDialog: $('#galleryDialog'),
+  duplicatesButton: $('#duplicatesButton'),
+  duplicatesDialog: $('#duplicatesDialog'),
+  duplicatesStatus: $('#duplicatesStatus'),
+  duplicatesList: $('#duplicatesList'),
+  duplicatesScanButton: $('#duplicatesScanButton'),
+  duplicatesCancelButton: $('#duplicatesCancelButton'),
+  duplicatesRestoreButton: $('#duplicatesRestoreButton'),
   galleryForm: $('#galleryForm'),
   galleryNameInput: $('#galleryNameInput'),
+  searchInput: $('#searchInput'),
+  kindFilter: $('#kindFilter'),
+  directoryFilter: $('#directoryFilter'),
+  sortSelect: $('#sortSelect'),
+  unseenFilter: $('#unseenFilter'),
+  resetSeenButton: $('#resetSeenButton'),
+  shortcutsButton: $('#shortcutsButton'),
+  shortcutsDialog: $('#shortcutsDialog'),
+  slideshowButton: $('#slideshowButton'),
 };
 
 const supportsBitmap = typeof createImageBitmap === 'function';
@@ -150,6 +181,9 @@ function openDb() {
         if (!db.objectStoreNames.contains('sources')) db.createObjectStore('sources', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('galleries')) db.createObjectStore('galleries', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('index')) db.createObjectStore('index');
+        if (!db.objectStoreNames.contains('fingerprints')) db.createObjectStore('fingerprints');
+        if (!db.objectStoreNames.contains('favorites')) db.createObjectStore('favorites');
+        if (!db.objectStoreNames.contains('seen')) db.createObjectStore('seen');
         const hasThumbnails = db.objectStoreNames.contains('thumbnails');
         const thumbnails = hasThumbnails ? request.transaction.objectStore('thumbnails') : db.createObjectStore('thumbnails');
         if (!thumbnails.indexNames.contains('usedAt')) thumbnails.createIndex('usedAt', 'usedAt');
@@ -259,18 +293,135 @@ async function sourcesFor(galleryId) {
 const saveSource = (source) => dbPut('sources', source);
 const removeSource = (id) => dbDelete('sources', id);
 
-/** Drops favorites that point at folders which no longer exist. */
-function pruneFavorites(directoryIds) {
+/** Favorites are stored per gallery so each gallery has its own set. */
+const favoriteRecordKey = (galleryId, imageKey) => `${galleryId}\u0000${imageKey}`;
+
+async function loadFavoritesFor(galleryId) {
+  state.favorites = new Set();
+  state.favoriteOrder = new Map();
+  try {
+    const range = IDBKeyRange.bound(`${galleryId}\u0000`, `${galleryId}\u0000\uffff`);
+    const records = await dbGetRange('favorites', range);
+    for (const record of records || []) {
+      if (!record?.imageKey) continue;
+      state.favorites.add(record.imageKey);
+      state.favoriteOrder.set(record.imageKey, record.addedAt || 0);
+    }
+  } catch {
+    /* favorites are best effort */
+  }
+}
+
+async function persistFavorite(image, added) {
+  const recordKey = favoriteRecordKey(state.activeGallery, image.key);
+  if (added) {
+    await dbPut(
+      'favorites',
+      { galleryId: state.activeGallery, imageKey: image.key, addedAt: state.favoriteOrder.get(image.key) || Date.now() },
+      recordKey,
+    ).catch(() => {});
+  } else {
+    await dbDelete('favorites', recordKey).catch(() => {});
+  }
+}
+
+/** Moves favorites written by older builds (a single global localStorage set). */
+async function migrateLocalFavorites() {
+  let legacy = [];
+  try {
+    legacy = JSON.parse(localStorage.getItem('favorites') || '[]');
+  } catch {
+    legacy = [];
+  }
+  if (!legacy.length) return;
+  localStorage.removeItem('favorites');
+  if (state.favorites.size) return;
+  const base = Date.now();
+  for (const [index, imageKey] of legacy.entries()) {
+    await dbPut(
+      'favorites',
+      { galleryId: state.activeGallery, imageKey, addedAt: base + index },
+      favoriteRecordKey(state.activeGallery, imageKey),
+    ).catch(() => {});
+  }
+  await loadFavoritesFor(state.activeGallery);
+}
+
+/** Drops favorites that point at folders which no longer exist (any gallery). */
+async function pruneFavorites(directoryIds) {
   if (!directoryIds.length) return;
   const prefixes = directoryIds.map((id) => `${id}:`);
-  let changed = false;
+  const matches = (imageKey) => prefixes.some((prefix) => imageKey.startsWith(prefix));
   for (const key of [...state.favorites]) {
-    if (prefixes.some((prefix) => key.startsWith(prefix))) {
+    if (matches(key)) {
       state.favorites.delete(key);
-      changed = true;
+      state.favoriteOrder.delete(key);
     }
   }
-  if (changed) localStorage.setItem('favorites', JSON.stringify([...state.favorites]));
+  try {
+    const keys = await dbRun('favorites', 'readonly', (store) => store.getAllKeys());
+    const doomed = (keys || []).filter((key) => {
+      const separator = key.indexOf('\u0000');
+      return separator >= 0 && matches(key.slice(separator + 1));
+    });
+    if (!doomed.length) return;
+    const db = await openDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('favorites', 'readwrite');
+      const store = tx.objectStore('favorites');
+      doomed.forEach((key) => store.delete(key));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    /* best effort */
+  }
+}
+
+/* ---- seen (already-viewed) tracking -------------------------------------- */
+
+const pendingSeen = new Set();
+let seenFlushTimer = null;
+
+function markSeen(image) {
+  if (!image || state.seen.has(image.key)) return;
+  state.seen.add(image.key);
+  pendingSeen.add(image.key);
+  if (elements.resetSeenButton) elements.resetSeenButton.hidden = false;
+  clearTimeout(seenFlushTimer);
+  seenFlushTimer = setTimeout(flushSeen, 400);
+}
+
+async function flushSeen() {
+  if (!pendingSeen.size) return;
+  const keys = [...pendingSeen];
+  pendingSeen.clear();
+  try {
+    const db = await openDb();
+    const tx = db.transaction('seen', 'readwrite');
+    const store = tx.objectStore('seen');
+    for (const key of keys) store.put({ at: Date.now() }, key);
+  } catch {
+    /* seen history is best effort */
+  }
+}
+
+async function loadSeen() {
+  try {
+    const keys = await dbRun('seen', 'readonly', (store) => store.getAllKeys());
+    state.seen = new Set(keys || []);
+  } catch {
+    state.seen = new Set();
+  }
+}
+
+async function resetSeen() {
+  state.seen.clear();
+  pendingSeen.clear();
+  await dbRun('seen', 'readwrite', (store) => store.clear()).catch(() => {});
+  if (elements.resetSeenButton) elements.resetSeenButton.hidden = true;
+  applyView();
+  toast(t('seenReset'));
 }
 
 /* ---- thumbnails ---------------------------------------------------------- */
@@ -354,7 +505,7 @@ async function trimThumbnailCache() {
 
 // The index is sharded so a 20k image folder never becomes one multi-megabyte
 // IndexedDB value that has to be cloned in a single hit on startup.
-const INDEX_VERSION = 2;
+const INDEX_VERSION = 3;
 const INDEX_CHUNK_SIZE = 1000;
 
 const indexChunkKey = (directoryId, chunk) => `${directoryId}#${String(chunk).padStart(4, '0')}`;
@@ -383,7 +534,13 @@ async function readCachedIndex(directory) {
 }
 
 async function writeCachedIndex(directory, entries) {
-  const records = entries.map(({ name, relativePath, size, lastModified }) => ({ name, relativePath, size, lastModified }));
+  const records = entries.map(({ name, relativePath, size, lastModified, kind }) => ({
+    name,
+    relativePath,
+    size,
+    lastModified,
+    kind: kind || 'image',
+  }));
   const chunks = [];
   for (let start = 0; start < records.length; start += INDEX_CHUNK_SIZE) {
     chunks.push(records.slice(start, start + INDEX_CHUNK_SIZE));
@@ -649,6 +806,7 @@ function buildImages(directory, entries) {
     const image = {
       key: `${directory.id}:${entry.relativePath}`,
       name: entry.name,
+      kind: entry.kind || 'image',
       relativePath: entry.relativePath,
       path: `${directory.name}/${entry.relativePath}`,
       size: entry.size || 0,
@@ -663,7 +821,8 @@ function buildImages(directory, entries) {
   });
 }
 
-const collectImages = (directories) => directories.flatMap((directory) => imageCache.get(directory.id) || []);
+const collectImages = (directories) =>
+  directories.flatMap((directory) => imageCache.get(directory.id) || []).filter((image) => !state.hidden.has(image.key));
 
 async function permissionFor(directory) {
   // Native (path) folders need no per-launch permission.
@@ -758,13 +917,24 @@ function scheduleRescan(path) {
 
 function setImages(images) {
   state.images = images;
-  state.shuffled = state.favoritesOnly ? images.filter((image) => state.favorites.has(image.key)) : shuffle(images);
+  applyView();
+}
+
+/** Applies the toolbar filters and sort order, then re-renders the masonry. */
+function applyView() {
+  const filtered = filterImages(state.images, state.view, { favorites: state.favorites, seen: state.seen });
+  state.shuffled = sortImages(filtered, state.view.sort, {
+    locale: state.locale === 'zh' ? 'zh-CN' : 'en',
+    favoritesOrder: state.favoriteOrder,
+  });
   state.visible = 0;
   state.renderVersion += 1;
   state.renderPending = false;
   state.previewQueue.length = 0;
   elements.gallery.replaceChildren();
   elements.loading.hidden = state.shuffled.length === 0;
+  syncViewControls();
+  renderShell();
   renderMore();
 }
 
@@ -853,9 +1023,11 @@ async function switchGallery(id) {
   sessionStorage.setItem(scrollKey(state.activeGallery), String(window.scrollY));
   state.activeGallery = id;
   localStorage.setItem('activeGallery', id);
-  state.favoritesOnly = false;
-  elements.favoriteFilter.classList.remove('active');
+  state.view.query = '';
+  state.view.directoryId = 'all';
+  state.view.favoritesOnly = false;
   state.directories = await sourcesFor(id);
+  await loadFavoritesFor(id);
   state.directories.forEach((directory) => directoryMap.set(directory.id, directory));
   subdirectoryHandles.clear();
   setImages([]);
@@ -876,26 +1048,67 @@ function toast(message) {
   toast.timer = setTimeout(() => elements.toast.classList.remove('show'), 2400);
 }
 
+/** Rebuilds the folder filter so it only lists the active gallery's folders. */
+function updateDirectoryFilterOptions() {
+  if (!elements.directoryFilter) return;
+  const select = elements.directoryFilter;
+  const current = state.view.directoryId;
+  select.replaceChildren();
+  const all = document.createElement('option');
+  all.value = 'all';
+  all.textContent = t('directoryAll');
+  select.appendChild(all);
+  for (const directory of state.directories) {
+    const option = document.createElement('option');
+    option.value = directory.id;
+    option.textContent = directory.name;
+    select.appendChild(option);
+  }
+  if (current !== 'all' && !state.directories.some((directory) => directory.id === current)) {
+    state.view.directoryId = 'all';
+  }
+  select.value = state.view.directoryId;
+}
+
+/** Mirrors the view state onto the toolbar controls. */
+function syncViewControls() {
+  if (!elements.searchInput) return;
+  elements.searchInput.value = state.view.query;
+  elements.kindFilter.value = state.view.kind;
+  elements.sortSelect.value = state.view.sort;
+  updateDirectoryFilterOptions();
+  elements.unseenFilter.classList.toggle('active', state.view.unseenOnly);
+  elements.unseenFilter.setAttribute('aria-pressed', String(state.view.unseenOnly));
+  elements.favoriteFilter.classList.toggle('active', state.view.favoritesOnly);
+  elements.resetSeenButton.hidden = state.seen.size === 0;
+}
+
 function renderShell() {
   const hasDirectories = state.directories.length > 0;
   const enabled = state.directories.filter((directory) => directory.enabled !== false);
   const enabledDirectories = enabled.length;
   const hasImages = state.images.length > 0;
+  const visible = state.shuffled;
   const needsPermission = enabled.some((directory) => directory.permitted === false);
   const unavailable = enabled.some((directory) => directory.unavailable);
-  elements.galleryEmpty.hidden = state.loading || hasImages;
-  elements.galleryEmptyText.textContent = needsPermission
-    ? t('reconnect')
-    : unavailable
-      ? t('folderUnavailable')
-      : hasDirectories
-        ? t('emptyFolder')
-        : t('empty');
+  elements.galleryEmpty.hidden = state.loading || visible.length > 0;
+  const filteredOut = hasImages && visible.length === 0;
+  elements.galleryEmptyText.textContent = filteredOut
+    ? t('noMatches')
+    : needsPermission
+      ? t('reconnect')
+      : unavailable
+        ? t('folderUnavailable')
+        : hasDirectories
+          ? t('emptyFolder')
+          : t('empty');
   elements.galleryAddButton.textContent = needsPermission ? t('reconnectButton') : t('select');
+  elements.galleryAddButton.hidden = hasImages;
   elements.shuffleButton.disabled = !hasImages;
   elements.favoriteFilter.disabled = !hasImages;
+  const videoCount = visible.reduce((total, image) => total + (image.kind === 'video' ? 1 : 0), 0);
   elements.imageCount.textContent = hasImages
-    ? t('imageCount')(enabledDirectories, state.images.length)
+    ? t('imageCount')(enabledDirectories, visible.length - videoCount, videoCount)
     : hasDirectories
       ? t('needReconnect')
       : t('none');
@@ -1068,7 +1281,7 @@ function renderDirectories() {
       directoryMap.delete(directory.id);
       await removeSource(directory.id);
       await removeCachedIndex(directory.id);
-      pruneFavorites([directory.id]);
+      await pruneFavorites([directory.id]);
       state.directories = state.directories.filter((entry) => entry.id !== directory.id);
       await loadGallery();
     };
@@ -1076,6 +1289,7 @@ function renderDirectories() {
 
     elements.directoryList.appendChild(row);
   });
+  updateDirectoryFilterOptions();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1083,9 +1297,10 @@ function renderDirectories() {
 /* -------------------------------------------------------------------------- */
 
 function createCard(image, index) {
+  const isVideo = image.kind === 'video';
   const card = document.createElement('button');
   card.type = 'button';
-  card.className = 'photo-card';
+  card.className = `photo-card${isVideo ? ' is-video' : ''}`;
   card.dataset.index = String(index);
   card.dataset.estimatedHeight = String(DEFAULT_CARD_HEIGHT);
   card.setAttribute('aria-label', image.name);
@@ -1104,6 +1319,17 @@ function createCard(image, index) {
 
   shell.append(img, mark);
 
+  if (isVideo) {
+    const play = document.createElement('span');
+    play.className = 'video-play';
+    play.setAttribute('aria-hidden', 'true');
+    play.textContent = '\u25B6';
+    const duration = document.createElement('span');
+    duration.className = 'video-duration';
+    shell.append(play, duration);
+    if (image.duration) duration.textContent = formatDuration(image.duration);
+  }
+
   const meta = document.createElement('span');
   meta.className = 'photo-meta';
   meta.textContent = image.name;
@@ -1116,13 +1342,13 @@ function createCard(image, index) {
   return card;
 }
 
-function applyAspect(image, card) {
-  if (!image.width || !image.height) return;
+function applyAspect(image, card, width = image.width, height = image.height) {
+  if (!width || !height) return;
   const shell = card.querySelector('.image-shell');
-  if (shell) shell.style.aspectRatio = `${image.width} / ${image.height}`;
+  if (shell) shell.style.aspectRatio = `${width} / ${height}`;
   const column = card.parentElement;
   if (!column || !column.classList.contains('gallery-column')) return;
-  const estimated = Math.max(80, ((card.clientWidth || image.width || 320) * image.height) / image.width);
+  const estimated = Math.max(80, ((card.clientWidth || width || 320) * height) / width);
   column.dataset.height = String(
     Number(column.dataset.height || 0) - Number(card.dataset.estimatedHeight || DEFAULT_CARD_HEIGHT) + estimated,
   );
@@ -1236,18 +1462,10 @@ function restoreScroll(target) {
 }
 
 function reshuffle({ scroll = true } = {}) {
-  const source = state.favoritesOnly
-    ? state.images.filter((image) => state.favorites.has(image.key))
-    : state.images;
-  if (state.favoritesOnly && !source.length) toast(t('noFavorites'));
-  state.shuffled = shuffle(source);
-  state.visible = 0;
-  state.renderVersion += 1;
-  state.renderPending = false;
-  state.previewQueue.length = 0;
-  elements.gallery.replaceChildren();
-  elements.loading.hidden = state.shuffled.length === 0;
-  renderMore();
+  if (state.view.favoritesOnly && !state.images.some((image) => state.favorites.has(image.key))) {
+    toast(t('noFavorites'));
+  }
+  applyView();
   if (scroll) {
     window.scrollTo({ top: 0, behavior: 'smooth' });
     toast(t('reshuffled'));
@@ -1300,9 +1518,158 @@ function isLoadedThumb(image) {
   return Boolean(image.thumb && objectUrls.has(image.thumb.key));
 }
 
+/** Placeholder aspect ratio used until a poster frame exists. */
+const VIDEO_PLACEHOLDER_ASPECT = [16, 9];
+
+function setDurationBadge(card, seconds) {
+  const badge = card.querySelector('.video-duration');
+  if (badge) badge.textContent = formatDuration(seconds);
+}
+
+/** URL for a video source: asset protocol on desktop, blob URL in the browser. */
+async function videoSourceFor(image) {
+  if (image.absolutePath) return { url: native.fileUrl(image.absolutePath), cleanup: () => {} };
+  const file = await fileFor(image).catch(() => null);
+  if (!file) return null;
+  const url = URL.createObjectURL(file);
+  return { url, cleanup: () => URL.revokeObjectURL(url) };
+}
+
+/** Reads the duration from metadata only (no decoding of the whole clip). */
+async function readVideoDuration(image) {
+  const source = await videoSourceFor(image);
+  if (!source) return null;
+  const video = document.createElement('video');
+  video.preload = 'metadata';
+  video.muted = true;
+  try {
+    return await new Promise((resolve) => {
+      const finish = (value) => {
+        video.removeAttribute('src');
+        video.load();
+        resolve(value);
+      };
+      video.addEventListener('loadedmetadata', () => finish(video.duration), { once: true });
+      video.addEventListener('error', () => finish(null), { once: true });
+      video.src = source.url;
+    });
+  } finally {
+    source.cleanup();
+  }
+}
+
+function queueVideoDuration(image, card) {
+  if (Number.isFinite(image.duration) && image.duration > 0) {
+    setDurationBadge(card, image.duration);
+    return;
+  }
+  if (image.durationLoading) return;
+  image.durationLoading = true;
+  readVideoDuration(image)
+    .then((duration) => {
+      image.durationLoading = false;
+      if (!Number.isFinite(duration) || duration <= 0) return;
+      image.duration = duration;
+      // A later render reads image.duration when it builds the card.
+      if (card.isConnected) setDurationBadge(card, duration);
+    })
+    .catch(() => {
+      image.durationLoading = false;
+    });
+}
+
+/** Draws a poster frame from a File (browser build: blob URLs are same-origin). */
+async function videoPosterFromFile(file, width) {
+  const url = URL.createObjectURL(file);
+  const video = document.createElement('video');
+  video.preload = 'auto';
+  video.muted = true;
+  video.playsInline = true;
+  try {
+    await new Promise((resolve, reject) => {
+      video.addEventListener('loadeddata', resolve, { once: true });
+      video.addEventListener('error', () => reject(new Error('video decode failed')), { once: true });
+      video.src = url;
+    });
+    if (video.videoWidth === 0) return null;
+    if (Number.isFinite(video.duration) && video.duration > 0.5) {
+      await new Promise((resolve) => {
+        video.addEventListener('seeked', resolve, { once: true });
+        video.currentTime = Math.min(0.5, video.duration / 2);
+      });
+    }
+    const scale = Math.min(1, width / video.videoWidth);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+    canvas.width = 1;
+    canvas.height = 1;
+    if (!blob) return null;
+    return { blob, width: video.videoWidth, height: video.videoHeight };
+  } finally {
+    video.removeAttribute('src');
+    video.load();
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function loadVideoPreview({ image, card, version, width, thumbKey }) {
+  const reuse = objectUrlFor(thumbKey) ?? (isLoadedThumb(image) ? objectUrlFor(image.thumb.key) : null);
+  if (reuse) {
+    image.thumb = { key: thumbKey, url: reuse };
+    applyAspect(image, card);
+    paintCard(image, card, version, reuse);
+    queueVideoDuration(image, card);
+    return;
+  }
+
+  const cached = await getThumbnail(thumbKey);
+  if (!isLive(version, card)) return;
+  if (cached?.blob) {
+    image.width = cached.width;
+    image.height = cached.height;
+    applyAspect(image, card);
+    const url = rememberObjectUrl(thumbKey, URL.createObjectURL(cached.blob));
+    image.thumb = { key: thumbKey, url };
+    paintCard(image, card, version, url);
+    queueVideoDuration(image, card);
+    return;
+  }
+
+  let poster = null;
+  if (image.absolutePath) poster = await native.videoPoster(image.absolutePath, width).catch(() => null);
+  else {
+    const file = await fileFor(image).catch(() => null);
+    if (file) poster = await videoPosterFromFile(file, width).catch(() => null);
+  }
+  if (!isLive(version, card)) return;
+
+  if (poster) {
+    image.width = poster.width;
+    image.height = poster.height;
+    applyAspect(image, card);
+    const url = rememberObjectUrl(thumbKey, URL.createObjectURL(poster.blob));
+    image.thumb = { key: thumbKey, url };
+    paintCard(image, card, version, url);
+    putThumbnail(thumbKey, poster, width);
+  } else {
+    // No decoder available: placeholder card. The clip still plays in the lightbox.
+    applyAspect(image, card, VIDEO_PLACEHOLDER_ASPECT[0], VIDEO_PLACEHOLDER_ASPECT[1]);
+    card.classList.add('is-loaded', 'is-placeholder');
+  }
+  queueVideoDuration(image, card);
+}
+
 async function loadPreview({ image, card, version, width }) {
   if (!isLive(version, card)) return;
   const thumbKey = thumbKeyFor(image.cacheKey, width);
+
+  if (image.kind === 'video') {
+    await loadVideoPreview({ image, card, version, width, thumbKey });
+    return;
+  }
 
   // 1. already decoded this exact size
   const existing = objectUrlFor(thumbKey);
@@ -1413,6 +1780,7 @@ function applyZoom() {
 }
 
 function zoomBy(delta) {
+  if (elements.lightboxVideo && !elements.lightboxVideo.hidden) return;
   state.zoom = clamp(Number((state.zoom + delta).toFixed(2)), 0.5, 4);
   if (state.zoom <= 1) {
     state.panX = 0;
@@ -1429,6 +1797,7 @@ async function openLightbox(index) {
   const image = state.shuffled[index];
   if (!image) return;
   const token = (lightboxToken += 1);
+  markSeen(image);
 
   state.activeIndex = index;
   state.zoom = 1;
@@ -1436,10 +1805,36 @@ async function openLightbox(index) {
   state.panY = 0;
   if (state.lightboxUrl) URL.revokeObjectURL(state.lightboxUrl);
   state.lightboxUrl = null;
+  stopLightboxVideo();
+
+  const isVideo = image.kind === 'video';
+  elements.lightboxImage.hidden = isVideo;
+  elements.lightboxVideo.hidden = !isVideo;
+  elements.zoomIn.disabled = isVideo;
+  elements.zoomOut.disabled = isVideo;
 
   elements.lightboxCaption.textContent = formatCaption(image);
   updateFavoriteButton(image);
   applyZoom();
+
+  if (isVideo) {
+    if (!elements.lightbox.open) elements.lightbox.showModal();
+    if (image.absolutePath) {
+      elements.lightboxVideo.src = native.fileUrl(image.absolutePath);
+    } else {
+      const file = await fileFor(image).catch(() => null);
+      if (token !== lightboxToken) return;
+      if (!file) {
+        toast(t('imageUnreadable'));
+        return;
+      }
+      state.lightboxUrl = URL.createObjectURL(file);
+      elements.lightboxVideo.src = state.lightboxUrl;
+    }
+    elements.lightboxVideo.play().catch(() => {});
+    scheduleSlideshow();
+    return;
+  }
 
   // Show the already-decoded thumbnail first so navigation feels instant.
   const previewUrl = isLoadedThumb(image) ? objectUrlFor(image.thumb.key) : null;
@@ -1466,6 +1861,7 @@ async function openLightbox(index) {
   state.lightboxUrl = URL.createObjectURL(file);
   elements.lightboxImage.src = state.lightboxUrl;
   applyZoom();
+  scheduleSlideshow();
 }
 
 function moveLightbox(step) {
@@ -1473,8 +1869,57 @@ function moveLightbox(step) {
   openLightbox((state.activeIndex + step + state.shuffled.length) % state.shuffled.length);
 }
 
+const SLIDESHOW_DELAY = 3000;
+let slideshowTimer = null;
+
+function updateSlideshowButton() {
+  if (!elements.slideshowButton) return;
+  elements.slideshowButton.classList.toggle('active', state.slideshow);
+  elements.slideshowButton.setAttribute('aria-pressed', String(state.slideshow));
+  elements.slideshowButton.textContent = state.slideshow ? '\u2016' : '\u25B7';
+}
+
+function clearSlideshowTimer() {
+  clearTimeout(slideshowTimer);
+  slideshowTimer = null;
+}
+
+/** Queues the next slide; videos advance when they finish instead of on a timer. */
+function scheduleSlideshow() {
+  clearSlideshowTimer();
+  if (!state.slideshow || !elements.lightbox.open) return;
+  if (elements.lightboxVideo && !elements.lightboxVideo.hidden) return;
+  slideshowTimer = setTimeout(() => {
+    if (state.slideshow && elements.lightbox.open) moveLightbox(1);
+  }, SLIDESHOW_DELAY);
+}
+
+function setSlideshow(enabled) {
+  state.slideshow = enabled;
+  updateSlideshowButton();
+  clearSlideshowTimer();
+  if (enabled && elements.lightbox.open) {
+    scheduleSlideshow();
+    toast(t('slideshow'));
+  }
+}
+
+function stopLightboxVideo() {
+  const video = elements.lightboxVideo;
+  if (!video) return;
+  video.pause();
+  video.removeAttribute('src');
+  video.load();
+}
+
 function closeLightbox() {
   lightboxToken += 1;
+  clearSlideshowTimer();
+  state.slideshow = false;
+  updateSlideshowButton();
+  stopLightboxVideo();
+  elements.lightboxVideo.hidden = true;
+  elements.lightboxImage.hidden = false;
   if (state.lightboxUrl) URL.revokeObjectURL(state.lightboxUrl);
   state.lightboxUrl = null;
   elements.lightboxImage.removeAttribute('src');
@@ -1581,6 +2026,374 @@ async function reconnectDirectories() {
 }
 
 /* -------------------------------------------------------------------------- */
+/* duplicate detection                                                        */
+/* -------------------------------------------------------------------------- */
+
+const duplicatesState = {
+  running: false,
+  cancelled: false,
+  scanned: false,
+  exactGroups: [],
+  similarGroups: [],
+};
+
+/** cacheKey -> { quick?, full?, dhash?, width?, height?, flat? } */
+const fingerprintCache = new Map();
+
+function setDuplicatesStatus(text) {
+  duplicatesState.status = text;
+  if (elements.duplicatesStatus) elements.duplicatesStatus.textContent = text;
+}
+
+async function loadFingerprint(image) {
+  const cached = fingerprintCache.get(image.cacheKey);
+  if (cached) return cached;
+  const stored = await dbGet('fingerprints', image.cacheKey).catch(() => null);
+  if (stored) fingerprintCache.set(image.cacheKey, stored);
+  return stored || null;
+}
+
+function rememberFingerprint(image, patch) {
+  const next = { ...(fingerprintCache.get(image.cacheKey) || {}), ...patch };
+  fingerprintCache.set(image.cacheKey, next);
+  dbPut('fingerprints', next, image.cacheKey).catch(() => {});
+  return next;
+}
+
+/** Runs `worker` over `items` with bounded concurrency; stops when cancelled. */
+async function mapLimit(items, limit, worker) {
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length && !duplicatesState.cancelled) {
+      const item = items[cursor];
+      cursor += 1;
+      await worker(item);
+    }
+  });
+  await Promise.all(runners);
+}
+
+async function digestHex(buffer) {
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/** Mirrors `quick_hash` in library.rs: [size u64][first 64KB][last 64KB]. */
+async function quickHashOfFile(file) {
+  const windowSize = 64 * 1024;
+  const head = new Uint8Array(await file.slice(0, windowSize).arrayBuffer());
+  const tail =
+    file.size > windowSize
+      ? new Uint8Array(await file.slice(Math.max(0, file.size - windowSize)).arrayBuffer())
+      : new Uint8Array();
+  const data = new Uint8Array(8 + head.byteLength + tail.byteLength);
+  new DataView(data.buffer).setBigUint64(0, BigInt(file.size), true);
+  data.set(head, 8);
+  data.set(tail, 8 + head.byteLength);
+  return digestHex(data);
+}
+
+const fullHashOfFile = async (file) => digestHex(await file.arrayBuffer());
+
+async function dhashOfFile(file) {
+  const bitmap = await createImageBitmap(file);
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = 9;
+    canvas.height = 8;
+    const context = canvas.getContext('2d', { willReadFrequently: true });
+    context.drawImage(bitmap, 0, 0, 9, 8);
+    const { data } = context.getImageData(0, 0, 9, 8);
+    const grid = [];
+    for (let index = 0; index < 72; index += 1) {
+      const offset = index * 4;
+      grid.push(Math.round(0.299 * data[offset] + 0.587 * data[offset + 1] + 0.114 * data[offset + 2]));
+    }
+    return { dhash: dhashFromGrid(grid), width: bitmap.width, height: bitmap.height, flat: isFlatGrid(grid) };
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function computeQuickHashes(images) {
+  const nativeImages = images.filter((image) => image.absolutePath);
+  const fileImages = images.filter((image) => !image.absolutePath);
+  if (nativeImages.length) {
+    const hashes = await native.hashFiles(nativeImages.map((image) => image.absolutePath), false).catch(() => []);
+    nativeImages.forEach((image, index) => {
+      if (hashes[index]) rememberFingerprint(image, { quick: hashes[index] });
+    });
+  }
+  await mapLimit(fileImages, 4, async (image) => {
+    const file = await fileFor(image).catch(() => null);
+    if (!file) return;
+    const quick = await quickHashOfFile(file).catch(() => null);
+    if (quick) rememberFingerprint(image, { quick });
+  });
+}
+
+async function computeFullHashes(images) {
+  const nativeImages = images.filter((image) => image.absolutePath);
+  const fileImages = images.filter((image) => !image.absolutePath);
+  if (nativeImages.length) {
+    const hashes = await native.hashFiles(nativeImages.map((image) => image.absolutePath), true).catch(() => []);
+    nativeImages.forEach((image, index) => {
+      if (hashes[index]) rememberFingerprint(image, { full: hashes[index] });
+    });
+  }
+  await mapLimit(fileImages, 2, async (image) => {
+    const file = await fileFor(image).catch(() => null);
+    if (!file) return;
+    const full = await fullHashOfFile(file).catch(() => null);
+    if (full) rememberFingerprint(image, { full });
+  });
+}
+
+async function computePerceptualHashes(images, onProgress) {
+  const nativeImages = images.filter((image) => image.absolutePath);
+  const fileImages = images.filter((image) => !image.absolutePath);
+  let done = 0;
+  const chunkSize = 24;
+
+  for (let start = 0; start < nativeImages.length; start += chunkSize) {
+    if (duplicatesState.cancelled) return;
+    const chunk = nativeImages.slice(start, start + chunkSize);
+    const results = await native.dhashFiles(chunk.map((image) => image.absolutePath)).catch(() => []);
+    results.forEach((result, index) => {
+      if (result?.hash) {
+        rememberFingerprint(chunk[index], {
+          dhash: result.hash,
+          width: result.width,
+          height: result.height,
+          flat: result.flat,
+        });
+      }
+    });
+    done += chunk.length;
+    onProgress?.(done);
+  }
+
+  await mapLimit(fileImages, 2, async (image) => {
+    const file = await fileFor(image).catch(() => null);
+    if (file) {
+      const result = await dhashOfFile(file).catch(() => null);
+      if (result) rememberFingerprint(image, result);
+    }
+    done += 1;
+    onProgress?.(done);
+  });
+}
+
+function toggleHidden(image) {
+  if (state.hidden.has(image.key)) state.hidden.delete(image.key);
+  else state.hidden.add(image.key);
+  localStorage.setItem('hiddenKeys', JSON.stringify([...state.hidden]));
+  const active = state.directories.filter((directory) => directory.enabled !== false);
+  const next = collectImages(active);
+  if (!sameImageSet(next, state.images)) setImages(next);
+  renderShell();
+  renderDuplicatesDialog();
+}
+
+function restoreHidden() {
+  if (!state.hidden.size) return;
+  state.hidden.clear();
+  localStorage.removeItem('hiddenKeys');
+  const active = state.directories.filter((directory) => directory.enabled !== false);
+  setImages(collectImages(active));
+  renderShell();
+  renderDuplicatesDialog();
+}
+
+async function scanDuplicates() {
+  if (duplicatesState.running) return;
+  duplicatesState.running = true;
+  duplicatesState.cancelled = false;
+  duplicatesState.scanned = false;
+  duplicatesState.exactGroups = [];
+  duplicatesState.similarGroups = [];
+  renderDuplicatesDialog();
+  setDuplicatesStatus(t('duplicatesScanning'));
+
+  try {
+    const images = state.images.filter((image) => !state.hidden.has(image.key));
+
+    // --- byte-identical: only files sharing a size can be identical --------
+    const candidates = sizeCollisions(images);
+    const missingQuick = [];
+    for (const image of candidates) {
+      const record = await loadFingerprint(image);
+      if (!record?.quick) missingQuick.push(image);
+    }
+    if (missingQuick.length) {
+      setDuplicatesStatus(t('duplicatesHashing')(0, missingQuick.length));
+      await computeQuickHashes(missingQuick);
+    }
+
+    const byQuick = new Map();
+    for (const image of candidates) {
+      const quick = fingerprintCache.get(image.cacheKey)?.quick;
+      if (!quick) continue;
+      const bucket = byQuick.get(quick);
+      if (bucket) bucket.push(image);
+      else byQuick.set(quick, [image]);
+    }
+    const quickCollisions = [...byQuick.values()].filter((group) => group.length > 1).flat();
+
+    const missingFull = [];
+    for (const image of quickCollisions) {
+      const record = await loadFingerprint(image);
+      if (!record?.full) missingFull.push(image);
+    }
+    if (missingFull.length) {
+      setDuplicatesStatus(t('duplicatesHashing')(0, missingFull.length));
+      await computeFullHashes(missingFull);
+    }
+
+    const exactItems = quickCollisions
+      .map((image) => ({ image, full: fingerprintCache.get(image.cacheKey)?.full }))
+      .filter((item) => item.full);
+    const exactGroups = groupExactDuplicates(exactItems).map((group) => group.map((item) => item.image));
+
+    // --- perceptual (visual) similarity ------------------------------------
+    const imageOnly = images.filter((image) => image.kind !== 'video');
+    const missingDhash = [];
+    for (const image of imageOnly) {
+      const record = await loadFingerprint(image);
+      if (!record?.dhash) missingDhash.push(image);
+    }
+    if (missingDhash.length) {
+      setDuplicatesStatus(t('duplicatesHashing')(0, missingDhash.length));
+      await computePerceptualHashes(missingDhash, (done) => {
+        setDuplicatesStatus(t('duplicatesHashing')(done, missingDhash.length));
+      });
+    }
+
+    const exactKeys = new Set(exactGroups.flat().map((image) => image.key));
+    const exactRepresentative = new Map();
+    exactGroups.forEach((group) => group.forEach((image) => exactRepresentative.set(image.key, group[0].key)));
+
+    // Exact copies are compared too: a re-encoded copy must be able to match
+    // them. Groups that add nothing over the exact groups are dropped, and at
+    // most one member per exact group is shown.
+    const similarityItems = imageOnly.map((image) => {
+      const record = fingerprintCache.get(image.cacheKey) || {};
+      return {
+        key: image.key,
+        image,
+        dhash: record.dhash,
+        width: record.width,
+        height: record.height,
+        flat: record.flat,
+        size: image.size,
+      };
+    });
+    const similarGroups = groupSimilarImages(similarityItems)
+      .map((group) => group.map((item) => item.image))
+      .filter((group) => group.some((image) => !exactKeys.has(image.key)))
+      .map((group) => {
+        const seen = new Set();
+        return group.filter((image) => {
+          const bucket = exactRepresentative.get(image.key) || image.key;
+          if (seen.has(bucket)) return false;
+          seen.add(bucket);
+          return true;
+        });
+      });
+
+    if (duplicatesState.cancelled) return;
+    duplicatesState.exactGroups = exactGroups;
+    duplicatesState.similarGroups = similarGroups;
+    duplicatesState.scanned = true;
+  } catch {
+    setDuplicatesStatus(t('duplicatesFailed'));
+  } finally {
+    duplicatesState.running = false;
+    renderDuplicatesDialog();
+  }
+}
+
+function createDuplicateRow(image) {
+  const hidden = state.hidden.has(image.key);
+  const row = document.createElement('div');
+  row.className = `duplicate-row${hidden ? ' is-hidden' : ''}`;
+
+  const thumb = document.createElement('div');
+  thumb.className = 'duplicate-thumb';
+  const thumbUrl = image.thumb && objectUrls.has(image.thumb.key) ? objectUrlFor(image.thumb.key) : null;
+  if (thumbUrl && image.kind !== 'video') {
+    const img = document.createElement('img');
+    img.src = thumbUrl;
+    img.alt = '';
+    thumb.appendChild(img);
+  } else {
+    thumb.textContent = image.kind === 'video' ? '\u25B6' : '\u25A1';
+  }
+
+  const info = document.createElement('div');
+  info.className = 'duplicate-info';
+  const name = document.createElement('div');
+  name.className = 'duplicate-name';
+  name.textContent = image.name;
+  const detail = document.createElement('div');
+  detail.className = 'duplicate-detail';
+  detail.textContent = `${image.path} · ${formatBytes(image.size || 0)}`;
+  info.append(name, detail);
+
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'text-button duplicate-toggle';
+  toggle.textContent = hidden ? t('duplicatesUnhide') : t('duplicatesHide');
+  toggle.onclick = () => toggleHidden(image);
+
+  row.append(thumb, info, toggle);
+  return row;
+}
+
+function renderDuplicatesDialog() {
+  if (!elements.duplicatesList) return;
+  elements.duplicatesScanButton.disabled = duplicatesState.running;
+  elements.duplicatesScanButton.textContent = duplicatesState.scanned ? t('duplicatesRescan') : t('duplicatesScan');
+  elements.duplicatesCancelButton.hidden = !duplicatesState.running;
+  elements.duplicatesRestoreButton.hidden = state.hidden.size === 0;
+  elements.duplicatesRestoreButton.textContent = t('duplicatesRestore')(state.hidden.size);
+
+  if (duplicatesState.running) return;
+
+  elements.duplicatesList.replaceChildren();
+  if (!duplicatesState.scanned) {
+    if (!duplicatesState.status) setDuplicatesStatus(t('duplicatesHint'));
+    return;
+  }
+
+  const { exactGroups, similarGroups } = duplicatesState;
+  setDuplicatesStatus(
+    exactGroups.length || similarGroups.length
+      ? t('duplicatesFound')(exactGroups.length, similarGroups.length)
+      : t('duplicatesNone'),
+  );
+
+  const appendGroup = (heading, items) => {
+    const section = document.createElement('div');
+    section.className = 'duplicate-group';
+    const head = document.createElement('div');
+    head.className = 'duplicate-group-head';
+    head.textContent = heading;
+    section.appendChild(head);
+    items.forEach((image) => section.appendChild(createDuplicateRow(image)));
+    elements.duplicatesList.appendChild(section);
+  };
+
+  for (const group of exactGroups) {
+    const wasted = group.slice(1).reduce((total, image) => total + (image.size || 0), 0);
+    appendGroup(t('exactGroup')(group.length, formatBytes(wasted)), group);
+  }
+  for (const group of similarGroups) {
+    appendGroup(t('similarGroup')(group.length), group);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
 /* locale                                                                     */
 /* -------------------------------------------------------------------------- */
 
@@ -1602,8 +2415,10 @@ function applyLocale() {
   elements.languageButton.textContent = state.locale === 'zh' ? 'EN' : '中';
   elements.languageButton.setAttribute('aria-label', t('switchLanguage'));
   renderGalleryPicker();
+  syncViewControls();
   renderShell();
   renderDirectories();
+  renderDuplicatesDialog();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1614,6 +2429,16 @@ elements.addButton.onclick = pickDirectory;
 elements.dialogAddButton.onclick = pickDirectory;
 elements.galleryAddButton.onclick = () => (state.directories.length ? reconnectDirectories() : pickDirectory());
 elements.manageButton.onclick = () => elements.directoryDialog.showModal();
+elements.duplicatesButton.onclick = () => {
+  elements.duplicatesDialog.showModal();
+  renderDuplicatesDialog();
+};
+elements.duplicatesScanButton.onclick = () => scanDuplicates();
+elements.duplicatesCancelButton.onclick = () => {
+  duplicatesState.cancelled = true;
+  setDuplicatesStatus(t('duplicatesCancelled'));
+};
+elements.duplicatesRestoreButton.onclick = () => restoreHidden();
 elements.refreshButton.onclick = async () => {
   state.directories.forEach((directory) => {
     directory.scannedAt = 0;
@@ -1625,10 +2450,47 @@ elements.refreshButton.onclick = async () => {
 };
 elements.shuffleButton.onclick = () => reshuffle();
 elements.favoriteFilter.onclick = () => {
-  state.favoritesOnly = !state.favoritesOnly;
-  elements.favoriteFilter.classList.toggle('active', state.favoritesOnly);
+  state.view.favoritesOnly = !state.view.favoritesOnly;
+  // Favorites get a stable order (newest first); restore shuffle when leaving.
+  if (state.view.favoritesOnly && state.view.sort === 'random') state.view.sort = 'favorited';
+  if (!state.view.favoritesOnly && state.view.sort === 'favorited') state.view.sort = 'random';
   reshuffle();
 };
+
+/* ---- gallery toolbar ----------------------------------------------------- */
+
+let searchTimer = null;
+
+elements.searchInput.addEventListener('input', () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    state.view.query = elements.searchInput.value;
+    applyView();
+  }, 160);
+});
+elements.kindFilter.onchange = () => {
+  state.view.kind = elements.kindFilter.value;
+  applyView();
+};
+elements.directoryFilter.onchange = () => {
+  state.view.directoryId = elements.directoryFilter.value;
+  applyView();
+};
+elements.sortSelect.onchange = () => {
+  state.view.sort = elements.sortSelect.value;
+  applyView();
+};
+elements.unseenFilter.onclick = () => {
+  state.view.unseenOnly = !state.view.unseenOnly;
+  applyView();
+};
+elements.resetSeenButton.onclick = () => resetSeen();
+
+elements.shortcutsButton.onclick = () => elements.shortcutsDialog.showModal();
+elements.slideshowButton.onclick = () => setSlideshow(!state.slideshow);
+elements.lightboxVideo.addEventListener('ended', () => {
+  if (state.slideshow && elements.lightbox.open) moveLightbox(1);
+});
 elements.languageButton.onclick = () => {
   state.locale = state.locale === 'zh' ? 'en' : 'zh';
   localStorage.setItem('locale', state.locale);
@@ -1678,17 +2540,30 @@ elements.directoryDialog.addEventListener('click', (event) => {
 elements.galleryDialog.addEventListener('click', (event) => {
   if (event.target === elements.galleryDialog) elements.galleryDialog.close();
 });
+elements.duplicatesDialog.addEventListener('click', (event) => {
+  if (event.target === elements.duplicatesDialog) elements.duplicatesDialog.close();
+});
+elements.shortcutsDialog.addEventListener('click', (event) => {
+  if (event.target === elements.shortcutsDialog) elements.shortcutsDialog.close();
+});
 
 /* ---- lightbox controls --------------------------------------------------- */
 
-elements.favoriteImage.onclick = () => {
-  const image = state.shuffled[state.activeIndex];
+function toggleFavorite(image = state.shuffled[state.activeIndex]) {
   if (!image) return;
-  if (state.favorites.has(image.key)) state.favorites.delete(image.key);
-  else state.favorites.add(image.key);
-  localStorage.setItem('favorites', JSON.stringify([...state.favorites]));
+  const added = !state.favorites.has(image.key);
+  if (added) {
+    state.favorites.add(image.key);
+    state.favoriteOrder.set(image.key, Date.now());
+  } else {
+    state.favorites.delete(image.key);
+    state.favoriteOrder.delete(image.key);
+  }
+  persistFavorite(image, added);
   updateFavoriteButton(image);
-};
+}
+
+elements.favoriteImage.onclick = () => toggleFavorite();
 
 elements.zoomIn.onclick = () => zoomBy(0.25);
 elements.zoomOut.onclick = () => zoomBy(-0.25);
@@ -1746,11 +2621,43 @@ elements.lightboxImage.addEventListener('pointermove', (event) => {
 
 elements.lightbox.addEventListener('close', closeLightbox);
 
+function isTypingTarget(target) {
+  if (!target || !target.tagName) return false;
+  const tag = target.tagName.toLowerCase();
+  return tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable;
+}
+
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape') closeGalleryMenu();
+  if (event.key === 'Escape') {
+    closeGalleryMenu();
+    return;
+  }
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  if (isTypingTarget(event.target)) return;
+
+  if (event.key === '?' || (event.key === '/' && event.shiftKey)) {
+    event.preventDefault();
+    if (elements.shortcutsDialog.open) elements.shortcutsDialog.close();
+    else elements.shortcutsDialog.showModal();
+    return;
+  }
+  if (event.key === '/' && !event.shiftKey && !elements.lightbox.open) {
+    event.preventDefault();
+    elements.searchInput.focus();
+    elements.searchInput.select();
+    return;
+  }
+
   if (!elements.lightbox.open) return;
-  if (event.key === 'ArrowLeft') moveLightbox(-1);
-  else if (event.key === 'ArrowRight') moveLightbox(1);
+  const key = event.key.toLowerCase();
+  if (event.key === 'ArrowLeft' || key === 'k') moveLightbox(-1);
+  else if (event.key === 'ArrowRight' || key === 'j') moveLightbox(1);
+  else if (event.key === ' ' && !elements.lightboxVideo.hidden) {
+    event.preventDefault();
+    if (elements.lightboxVideo.paused) elements.lightboxVideo.play().catch(() => {});
+    else elements.lightboxVideo.pause();
+  } else if (key === 'f') toggleFavorite();
+  else if (key === 's') setSlideshow(!state.slideshow);
   else if (event.key === '+' || event.key === '=') zoomBy(0.25);
   else if (event.key === '-') zoomBy(-0.25);
   else if (event.key === '0') {
@@ -1878,6 +2785,10 @@ async function init() {
     state.directories = [];
   }
   state.directories.forEach((directory) => directoryMap.set(directory.id, directory));
+
+  await loadSeen();
+  await loadFavoritesFor(state.activeGallery);
+  await migrateLocalFavorites();
 
   applyLocale();
   restoreScroll(Number(sessionStorage.getItem(scrollKey(state.activeGallery)) || 0));

@@ -8,7 +8,7 @@ A local masonry image browser built with Tauri. Create multiple galleries, link 
 
 ## Start
 
-Download stable builds from [GitHub Releases](https://github.com/Lethita/PicViewer/releases); the NSIS `.exe` installer is recommended. Pushing a `v*` tag that matches the app version makes GitHub Actions build and publish the installers automatically.
+Download stable builds from [GitHub Releases](https://github.com/Lethita/PicViewer/releases); the NSIS `.exe` installer is recommended. Every push to `dev` refreshes a pre-release tagged `beta` whose installer is versioned as the next patch plus `-dev` (for example `PicViewer-0.0.3-dev-windows-x64-setup.exe`, NSIS only), so unfinished work can be tried without waiting for a version tag. Pushing a `v*` tag that matches the app version makes GitHub Actions build and publish the installers automatically.
 
 To run from source without building the desktop app, any platform can start the bundled static server:
 
@@ -29,9 +29,13 @@ If PicViewer is already running on the default port, the launcher opens the exis
 - Add and remove multiple local folders, enable or disable them per gallery
 - **Native folder access on desktop**: folders are opened by the OS picker and remembered as paths, so there is no browser permission prompt on every launch, and folders are rescanned automatically when files change
 - Create, switch and delete independent galleries
-- Recursively discover JPG, PNG, GIF, WebP, BMP, AVIF, and SVG images
+- Search by name, filter by type/folder, sort by shuffle, newest, name or date favorited
+- Per-gallery favorites, “unseen only” tracking with reset, slideshow mode, and a `?` shortcuts help
+- Recursively discover JPG, PNG, GIF, WebP, BMP, AVIF, and SVG images, plus MP4, M4V, MOV, WebM, MKV and AVI videos
+- Videos play in the lightbox with native controls (Space toggles playback); grid cards show a poster frame and duration. The browser build draws the poster with canvas; the desktop build asks `ffmpeg` when it is on PATH and otherwise shows a placeholder card
 - Randomized masonry layout with incremental loading
 - Full-size preview, zoom with drag-to-pan, fullscreen mode, and keyboard navigation
+- Find duplicates: byte-identical copies (size + edge SHA-256, then full SHA-256) and visually similar pictures (64-bit dHash), with one-click hiding from the gallery — files are never deleted
 - Remember folder handles and thumbnails with IndexedDB, plus a sharded folder index so the next start renders almost instantly instead of rescanning everything
 - Thumbnails are generated off-thread (Rust on desktop, a Web Worker in the browser), sized to the actual column width, and kept within a byte budget
 - Chinese and English interface

@@ -15,12 +15,16 @@ use std::time::UNIX_EPOCH;
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::io::{Read, Seek, SeekFrom};
 use tauri::ipc::Response;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
-/// Extensions the gallery accepts. They match `IMAGE_EXTENSIONS` in shared.js.
+/// Media extensions the gallery accepts. Keep in sync with `IMAGE_EXTENSIONS`
+/// and `VIDEO_EXTENSIONS` in shared.js (a unit test checks both sides).
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "svg"];
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "webm", "mkv", "avi"];
 
 /// Thumbnails are rendered in Rust, so the size classes are shared with the
 /// web build (see `THUMBNAIL_TIERS` in shared.js).
@@ -47,6 +51,8 @@ pub struct LibraryState {
 #[derive(Serialize)]
 pub struct ImageEntry {
     pub name: String,
+    /// "image" or "video"; the web layer skips image decoding for videos.
+    pub kind: String,
     /// Path relative to the scanned folder, used as a stable cache key.
     pub relative: String,
     /// Absolute path, handed to the asset protocol / thumbnail renderer.
@@ -67,10 +73,19 @@ struct ScanProgress {
     found: usize,
 }
 
-fn is_image(name: &str) -> bool {
-    match name.rsplit_once('.') {
-        Some((stem, extension)) => !stem.is_empty() && IMAGE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()),
-        None => false,
+/// Mirrors `mediaKindFor` in shared.js.
+fn media_kind(name: &str) -> Option<&'static str> {
+    let (stem, extension) = name.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    let extension = extension.to_ascii_lowercase();
+    if IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+        Some("image")
+    } else if VIDEO_EXTENSIONS.contains(&extension.as_str()) {
+        Some("video")
+    } else {
+        None
     }
 }
 
@@ -123,9 +138,9 @@ pub fn scan_folder(app: AppHandle, path: String) -> Result<ScanResult, String> {
                 continue;
             }
             let file_name = item.file_name().to_string_lossy().to_string();
-            if !is_image(&file_name) {
+            let Some(kind) = media_kind(&file_name) else {
                 continue;
-            }
+            };
             let file_path = item.path();
             let relative = file_path
                 .strip_prefix(&root)
@@ -137,6 +152,7 @@ pub fn scan_folder(app: AppHandle, path: String) -> Result<ScanResult, String> {
             };
             entries.push(ImageEntry {
                 name: file_name,
+                kind: kind.to_string(),
                 relative,
                 path: file_path.to_string_lossy().to_string(),
                 size,
@@ -176,7 +192,8 @@ pub fn make_thumbnail(path: String, width: u32) -> Result<Response, String> {
     Ok(Response::new(payload))
 }
 
-fn render_thumbnail(path: &Path, width: u32) -> Result<(Vec<u8>, u32, u32), String> {
+/// Decodes an image with size limits and EXIF orientation applied.
+fn decode_image(path: &Path) -> Result<image::DynamicImage, String> {
     use image::ImageDecoder;
 
     let file = fs::File::open(path).map_err(|error| error.to_string())?;
@@ -193,6 +210,11 @@ fn render_thumbnail(path: &Path, width: u32) -> Result<(Vec<u8>, u32, u32), Stri
     let orientation = decoder.orientation().map_err(|error| error.to_string())?;
     let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
     decoded.apply_orientation(orientation);
+    Ok(decoded)
+}
+
+fn render_thumbnail(path: &Path, width: u32) -> Result<(Vec<u8>, u32, u32), String> {
+    let mut decoded = decode_image(path)?;
 
     let natural_width = decoded.width();
     let natural_height = decoded.height();
@@ -206,6 +228,161 @@ fn render_thumbnail(path: &Path, width: u32) -> Result<(Vec<u8>, u32, u32), Stri
     let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, THUMBNAIL_QUALITY);
     decoded.write_with_encoder(encoder).map_err(|error| error.to_string())?;
     Ok((jpeg, natural_width, natural_height))
+}
+
+/* -------------------------------------------------------------------------- */
+/* duplicate detection                                                        */
+/* -------------------------------------------------------------------------- */
+
+/// Bytes read from each end of a file for the cheap "probably identical" hash.
+const QUICK_HASH_WINDOW: u64 = 64 * 1024;
+
+/// SHA-256 of a whole file; streamed so large files never sit in memory.
+fn full_hash(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// SHA-256 of `[size][first 64KB][last 64KB]`. Two files with different sizes
+/// or different edges cannot be byte-identical, so this is enough to prune.
+fn quick_hash(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let size = file.metadata().map_err(|error| error.to_string())?.len();
+    let mut hasher = Sha256::new();
+    hasher.update(size.to_le_bytes());
+
+    let mut head = vec![0u8; (size.min(QUICK_HASH_WINDOW)) as usize];
+    file.read_exact(&mut head).map_err(|error| error.to_string())?;
+    hasher.update(&head);
+
+    if size > QUICK_HASH_WINDOW {
+        let tail_start = size.saturating_sub(QUICK_HASH_WINDOW);
+        file.seek(SeekFrom::Start(tail_start)).map_err(|error| error.to_string())?;
+        let mut tail = vec![0u8; QUICK_HASH_WINDOW as usize];
+        file.read_exact(&mut tail).map_err(|error| error.to_string())?;
+        hasher.update(&tail);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Content hashes for the given paths. `full = false` only hashes the edges
+/// (cheap pre-filter); `full = true` streams the whole file.
+#[tauri::command(async)]
+pub fn hash_files(paths: Vec<String>, full: bool) -> Vec<Option<String>> {
+    paths
+        .iter()
+        .map(|path| -> Result<String, String> {
+            let path = Path::new(path);
+            if full {
+                full_hash(path)
+            } else {
+                quick_hash(path)
+            }
+        })
+        .map(|result| result.ok())
+        .collect()
+}
+
+#[derive(Serialize)]
+pub struct DhashResult {
+    /// 16 hex characters (64 bit difference hash).
+    pub hash: String,
+    pub width: u32,
+    pub height: u32,
+    /// True for flat images (solid colour), which would otherwise all collide.
+    pub flat: bool,
+}
+
+/// Perceptual (difference) hash of the given images, computed at 9x8 grayscale.
+#[tauri::command(async)]
+pub fn dhash_files(paths: Vec<String>) -> Vec<Option<DhashResult>> {
+    paths
+        .iter()
+        .map(|path| -> Result<DhashResult, String> {
+            let decoded = decode_image(Path::new(path))?;
+            let width = decoded.width();
+            let height = decoded.height();
+            let small = image::imageops::resize(&decoded.to_luma8(), 9, 8, image::imageops::FilterType::Triangle);
+            let grid: Vec<i32> = small.pixels().map(|pixel| i32::from(pixel[0])).collect();
+            let lowest = grid.iter().min().copied().unwrap_or(0);
+            let highest = grid.iter().max().copied().unwrap_or(0);
+            let mut nibbles = String::with_capacity(16);
+            let mut nibble = 0u8;
+            let mut bits = 0u8;
+            for row in 0..8 {
+                for column in 0..8 {
+                    let brighter = grid[row * 9 + column] > grid[row * 9 + column + 1];
+                    nibble = (nibble << 1) | u8::from(brighter);
+                    bits += 1;
+                    if bits == 4 {
+                        nibbles.push(char::from_digit(u32::from(nibble), 16).unwrap());
+                        nibble = 0;
+                        bits = 0;
+                    }
+                }
+            }
+            Ok(DhashResult {
+                hash: nibbles,
+                width,
+                height,
+                flat: highest - lowest <= 6,
+            })
+        })
+        .map(|result| result.ok())
+        .collect()
+}
+
+/// Renders a first-frame poster for a video. Uses `ffmpeg` when it is installed;
+/// otherwise the web layer keeps the placeholder card (the video still plays).
+#[tauri::command(async)]
+pub fn video_poster(path: String, width: u32) -> Result<Response, String> {
+    let width = width.clamp(MIN_THUMBNAIL_WIDTH, MAX_THUMBNAIL_WIDTH);
+    let jpeg = ffmpeg_poster(Path::new(&path), width)?;
+    let poster = image::load_from_memory(&jpeg).map_err(|error| error.to_string())?;
+    let mut payload = Vec::with_capacity(8 + jpeg.len());
+    payload.extend_from_slice(&poster.width().to_le_bytes());
+    payload.extend_from_slice(&poster.height().to_le_bytes());
+    payload.extend_from_slice(&jpeg);
+    Ok(Response::new(payload))
+}
+
+fn ffmpeg_poster(path: &Path, width: u32) -> Result<Vec<u8>, String> {
+    // Grab a frame slightly into the clip (avoids black intro frames), falling
+    // back to the very first frame for very short videos.
+    for seek in ["0.5", "0"] {
+        let mut command = std::process::Command::new("ffmpeg");
+        command.args(["-v", "error", "-ss", seek, "-i"]).arg(path).args([
+            "-frames:v",
+            "1",
+            "-vf",
+            &format!("scale={width}:-2"),
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-",
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = command.output().map_err(|error| format!("ffmpeg unavailable: {error}"))?;
+        if output.status.success() && !output.stdout.is_empty() {
+            return Ok(output.stdout);
+        }
+    }
+    Err("ffmpeg could not extract a poster frame".to_string())
 }
 
 /// Native folder picker. Returns an absolute path, so the web layer never has
@@ -270,9 +447,9 @@ pub fn unwatch_folder(state: State<'_, LibraryState>, path: String) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::{is_image, render_thumbnail};
+    use super::{dhash_files, ffmpeg_poster, full_hash, media_kind, quick_hash, render_thumbnail};
     use image::{Rgb, RgbImage};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn temp_png(width: u32, height: u32) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -288,20 +465,103 @@ mod tests {
     }
 
     #[test]
-    fn accepts_known_extensions_case_insensitively() {
-        assert!(is_image("a.JPG"));
-        assert!(is_image("a.webp"));
-        assert!(is_image("a.svg"));
+    fn classifies_images_case_insensitively() {
+        assert_eq!(media_kind("a.JPG"), Some("image"));
+        assert_eq!(media_kind("a.webp"), Some("image"));
+        assert_eq!(media_kind("a.svg"), Some("image"));
+    }
+
+    #[test]
+    fn classifies_videos() {
+        assert_eq!(media_kind("clip.mp4"), Some("video"));
+        assert_eq!(media_kind("CLIP.MOV"), Some("video"));
+        assert_eq!(media_kind("a.webm"), Some("video"));
+        assert_eq!(media_kind("a.mkv"), Some("video"));
     }
 
     #[test]
     fn rejects_other_files() {
-        assert!(!is_image("a.txt"));
-        assert!(!is_image("archive.tar.gz"));
-        assert!(!is_image(".gitignore"));
-        assert!(!is_image("no-extension"));
-        assert!(!is_image(""));
-        assert!(!is_image(".jpg"));
+        assert_eq!(media_kind("a.txt"), None);
+        assert_eq!(media_kind("archive.tar.gz"), None);
+        assert_eq!(media_kind(".gitignore"), None);
+        assert_eq!(media_kind("no-extension"), None);
+        assert_eq!(media_kind(""), None);
+        assert_eq!(media_kind(".jpg"), None);
+    }
+
+    #[test]
+    fn quick_hash_reads_only_the_edges_and_full_hash_reads_everything() {
+        let unique = format!("picviewer-hash-{}", std::process::id());
+        let original = std::env::temp_dir().join(format!("{unique}-a.bin"));
+        let copy = std::env::temp_dir().join(format!("{unique}-copy.bin"));
+        let edited = std::env::temp_dir().join(format!("{unique}-edited.bin"));
+
+        let payload: Vec<u8> = (0..200_000u32).map(|value| (value % 251) as u8).collect();
+        std::fs::write(&original, &payload).unwrap();
+        std::fs::write(&copy, &payload).unwrap();
+        let mut changed = payload.clone();
+        changed[100_000] = changed[100_000].wrapping_add(1); // inside the gap between the two windows
+        std::fs::write(&edited, &changed).unwrap();
+
+        assert_eq!(quick_hash(&original).unwrap(), quick_hash(&copy).unwrap());
+        assert_eq!(quick_hash(&original).unwrap(), quick_hash(&edited).unwrap(), "quick hash only covers the edges");
+        assert_eq!(full_hash(&original).unwrap(), full_hash(&copy).unwrap());
+        assert_ne!(full_hash(&original).unwrap(), full_hash(&edited).unwrap(), "full hash sees the middle byte");
+
+        for path in [&original, &copy, &edited] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn dhash_is_deterministic_and_flags_flat_images() {
+        let unique = format!("picviewer-dhash-{}", std::process::id());
+        let rising = std::env::temp_dir().join(format!("{unique}-rising.png"));
+        let falling = std::env::temp_dir().join(format!("{unique}-falling.png"));
+        let flat = std::env::temp_dir().join(format!("{unique}-flat.png"));
+
+        let paint = |inverted: bool| {
+            let mut image = RgbImage::new(90, 80);
+            for (x, _, pixel) in image.enumerate_pixels_mut() {
+                let ratio = x * 255 / 89;
+                let value = if inverted { (255 - ratio) as u8 } else { ratio as u8 };
+                *pixel = Rgb([value, value, value]);
+            }
+            image
+        };
+        paint(false).save(&rising).unwrap();
+        paint(true).save(&falling).unwrap();
+        RgbImage::from_pixel(90, 80, Rgb([120, 120, 120])).save(&flat).unwrap();
+
+        let results = dhash_files(vec![
+            rising.to_string_lossy().to_string(),
+            falling.to_string_lossy().to_string(),
+            flat.to_string_lossy().to_string(),
+            "/nonexistent/picviewer-image.png".to_string(),
+        ]);
+
+        let rising_hash = results[0].as_ref().expect("rising hash");
+        assert_eq!(rising_hash.hash, "0000000000000000", "brighter to the right hashes to all zeroes");
+        assert_eq!((rising_hash.width, rising_hash.height), (90, 80));
+        assert!(!rising_hash.flat);
+
+        let falling_hash = results[1].as_ref().expect("falling hash");
+        assert_eq!(falling_hash.hash, "ffffffffffffffff");
+
+        let flat_hash = results[2].as_ref().expect("flat hash");
+        assert!(flat_hash.flat, "a solid colour image must be flagged as flat");
+
+        assert!(results[3].is_none(), "unreadable files are skipped");
+
+        for path in [&rising, &falling, &flat] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn video_poster_fails_cleanly_for_a_missing_file() {
+        let error = ffmpeg_poster(Path::new("/nonexistent/picviewer-clip.mp4"), 320).unwrap_err();
+        assert!(!error.is_empty());
     }
 
     #[test]

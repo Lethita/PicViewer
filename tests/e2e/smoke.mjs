@@ -3,7 +3,15 @@
 
 import assert from 'node:assert/strict';
 
-import { indexKeys, seedGallery, thumbnailCacheInfo } from './seed.mjs';
+import {
+  addDuplicateImages,
+  addTestVideo,
+  favoriteRecords,
+  indexKeys,
+  seedGallery,
+  seenCount,
+  thumbnailCacheInfo,
+} from './seed.mjs';
 
 const IMAGE_COUNT = 11; // 10 root images + 1 nested, `notes.txt` ignored
 
@@ -94,7 +102,10 @@ export async function runSmoke(page, { log = console.log } = {}) {
 
   await page.locator('#favoriteImage').click();
   assert.equal(await page.locator('#favoriteImage').evaluate((node) => node.classList.contains('active')), true);
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('favorites')).length), 1);
+  const favorites = await favoriteRecords(page);
+  assert.equal(favorites.length, 1);
+  assert.equal(favorites[0].galleryId, 'default', 'favorites are scoped to the active gallery');
+  assert.ok(favorites[0].addedAt > 0);
 
   step('lightbox: closing restores focus and releases the original-size URL');
   await page.keyboard.press('Escape');
@@ -193,7 +204,210 @@ export async function runSmoke(page, { log = console.log } = {}) {
   await page.waitForTimeout(600);
   assert.equal(await page.locator('#galleryEmpty').isVisible(), true);
   assert.equal(await page.locator('#imageCount').textContent(), '尚未添加图片');
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('favorites') || '[]').length), 0);
+  assert.equal((await favoriteRecords(page)).length, 0, 'removing a folder prunes its favorites');
   assert.deepEqual(await indexKeys(page), []);
   assert.equal((await thumbnailCacheInfo(page)).count, 0);
+
+  // --------------------------------------------------------------- videos --
+  step('video: detected as media, placeholder/poster card and duration badge');
+  await seedGallery(page, { perFolder: 10 });
+  await addTestVideo(page, { folderName: 'travel' });
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('.photo-card.is-video.is-loaded', { timeout: 30000 });
+  await page.waitForTimeout(600);
+
+  assert.equal(await page.locator('.photo-card.is-video').count(), 1);
+  assert.equal(await page.locator('.photo-card').count(), 12);
+  assert.match(await page.locator('#imageCount').textContent(), /11 张图片 · 1 个视频/);
+  assert.equal(await page.locator('.photo-card.is-video .video-play').isVisible(), true);
+  await page.waitForFunction(
+    () => /\d+:\d{2}/.test(document.querySelector('.photo-card.is-video .video-duration')?.textContent || ''),
+    null,
+    { timeout: 15000 },
+  );
+  // The browser build draws a poster frame from the File with canvas.
+  await page.waitForFunction(() => {
+    const card = document.querySelector('.photo-card.is-video');
+    return card && !card.classList.contains('is-placeholder') && card.classList.contains('is-loaded');
+  }, null, { timeout: 15000 });
+
+  step('video: lightbox plays it and releases the decoder on close');
+  await page.locator('.photo-card.is-video').click();
+  await page.waitForSelector('#lightbox[open]');
+  await page.waitForFunction(
+    () => {
+      const video = document.querySelector('#lightboxVideo');
+      return video && !video.hidden && video.readyState >= 1 && video.duration > 0;
+    },
+    null,
+    { timeout: 10000 },
+  );
+  assert.equal(await page.locator('#lightboxImage').evaluate((node) => node.hidden), true, 'the image element hides for videos');
+  assert.equal(await page.locator('#zoomIn').isDisabled(), true, 'zoom does not apply to videos');
+  assert.match(await page.locator('#lightboxVideo').getAttribute('src'), /^blob:/);
+
+  await page.locator('#lightboxVideo').evaluate((node) => node.pause());
+  await page.keyboard.press(' ');
+  await page.waitForTimeout(400);
+  const played = await page.locator('#lightboxVideo').evaluate((node) => ({ paused: node.paused, time: node.currentTime }));
+  assert.equal(played.paused, false, 'space starts playback');
+  assert.ok(played.time > 0, 'playback advances');
+  await page.keyboard.press(' ');
+  await page.waitForTimeout(150);
+  assert.equal(await page.locator('#lightboxVideo').evaluate((node) => node.paused), true, 'space pauses playback');
+
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(250);
+  const released = await page.locator('#lightboxVideo').evaluate((node) => ({ src: node.getAttribute('src'), hidden: node.hidden }));
+  assert.equal(released.src, null, 'closing drops the video source');
+  assert.equal(released.hidden, true);
+  assert.equal(await page.locator('#lightboxImage').evaluate((node) => node.hidden), false);
+
+  // ------------------------------------------------------------ duplicates --
+  step('duplicates: exact copies and a re-encoded copy are grouped');
+  await addDuplicateImages(page, { folderName: 'travel' });
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('.photo-card.is-loaded', { timeout: 30000 });
+  // The browser build has no folder watcher, so new files need a refresh.
+  await page.locator('#refreshButton').click();
+  await page.waitForFunction(
+    () => /14 张图片/.test(document.querySelector('#imageCount').textContent || ''),
+    null,
+    { timeout: 30000 },
+  );
+  await page.waitForTimeout(400);
+  const cardsBeforeHiding = await page.locator('.photo-card').count();
+
+  await page.locator('#duplicatesButton').click();
+  await page.waitForSelector('#duplicatesDialog[open]');
+  await page.locator('#duplicatesScanButton').click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('#duplicatesList .duplicate-group').length > 0,
+    null,
+    { timeout: 60000 },
+  );
+  await page.waitForFunction(
+    () => !document.querySelector('#duplicatesScanButton').disabled,
+    null,
+    { timeout: 60000 },
+  );
+
+  const exactGroup = page
+    .locator('.duplicate-group')
+    .filter({ has: page.locator('.duplicate-group-head', { hasText: '完全相同' }) })
+    .filter({ hasText: 'dup-a.jpg' });
+  assert.equal(await exactGroup.count(), 1, 'the identical pair shares one exact group');
+  assert.equal(await exactGroup.locator('.duplicate-row').count(), 2);
+  assert.match(await exactGroup.locator('.duplicate-group-head').textContent(), /完全相同 × 2/);
+  assert.match(await exactGroup.locator('.duplicate-group-head').textContent(), /可省/);
+
+  const similarGroup = page
+    .locator('.duplicate-group')
+    .filter({ has: page.locator('.duplicate-group-head', { hasText: '视觉相似' }) })
+    .filter({ hasText: 'similar.jpg' });
+  assert.ok((await similarGroup.count()) > 0, 'the re-encoded copy shows up as similar');
+
+  step('duplicates: hiding removes the card from the gallery and can be restored');
+  await exactGroup.locator('.duplicate-row', { hasText: 'dup-b.jpg' }).locator('.duplicate-toggle').click();
+  await page.waitForTimeout(400);
+  assert.equal(await page.locator('.photo-card').count(), cardsBeforeHiding - 1);
+  assert.match(await page.locator('#duplicatesRestoreButton').textContent(), /恢复隐藏（1）/);
+
+  await page.locator('#duplicatesRestoreButton').click();
+  await page.waitForTimeout(500);
+  assert.equal(await page.locator('.photo-card').count(), cardsBeforeHiding);
+  assert.equal(await page.locator('#duplicatesRestoreButton').isVisible(), false);
+
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+  assert.equal(await page.locator('#duplicatesDialog').evaluate((node) => node.open), false);
+
+  // ----------------------------------------------------------- gallery view --
+  step('view: search, kind filter and name sort');
+  await page.fill('#searchInput', 'dup-');
+  await page.waitForTimeout(400);
+  const searched = await page.locator('.photo-card .photo-meta').allTextContents();
+  assert.deepEqual([...searched].sort(), ['dup-a.jpg', 'dup-b.jpg']);
+
+  await page.fill('#searchInput', '');
+  await page.waitForTimeout(400);
+  await page.selectOption('#kindFilter', 'video');
+  await page.waitForTimeout(400);
+  assert.equal(await page.locator('.photo-card').count(), 1);
+  assert.equal(await page.locator('.photo-card.is-video').count(), 1);
+  await page.selectOption('#kindFilter', 'all');
+  await page.waitForTimeout(300);
+
+  await page.selectOption('#sortSelect', 'name');
+  await page.waitForTimeout(400);
+  // Cards live in columns, so compare by insertion index rather than DOM order.
+  const sortedNames = await page.evaluate(() =>
+    [...document.querySelectorAll('.photo-card')]
+      .sort((left, right) => Number(left.dataset.index) - Number(right.dataset.index))
+      .map((card) => card.querySelector('.photo-meta').textContent),
+  );
+  assert.deepEqual(sortedNames, [...sortedNames].sort((a, b) => a.localeCompare(b, 'en')), 'name sort');
+  await page.selectOption('#sortSelect', 'random');
+  await page.waitForTimeout(300);
+
+  const folderOptions = await page.locator('#directoryFilter option').allTextContents();
+  assert.ok(folderOptions.length >= 2, 'the folder filter lists "all" plus the gallery folders');
+
+  step('view: unseen tracking, filter and reset');
+  await page.waitForTimeout(600); // let any pending seen flush finish
+  const seenBeforeReset = await seenCount(page);
+  assert.ok(seenBeforeReset >= 1, 'opening the lightbox records the image as seen');
+
+  await page.locator('#resetSeenButton').click();
+  await page.waitForTimeout(500);
+  assert.equal(await seenCount(page), 0, 'reset clears the stored seen history');
+  assert.equal(await page.locator('#resetSeenButton').isVisible(), false);
+
+  await page.locator('#unseenFilter').click();
+  await page.waitForTimeout(500);
+  const unseenTotal = await page.locator('.photo-card').count();
+  assert.ok(unseenTotal > 0, 'after a reset every item is unseen');
+
+  await page.locator('.photo-card').first().click();
+  await page.waitForSelector('#lightbox[open]');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(700);
+  assert.equal(await seenCount(page), 1, 'opening an item marks it seen');
+  assert.equal(await page.locator('#resetSeenButton').isVisible(), true);
+
+  await page.locator('#unseenFilter').click();
+  await page.waitForTimeout(300);
+  await page.locator('#unseenFilter').click();
+  await page.waitForTimeout(500);
+  assert.equal(await page.locator('.photo-card').count(), unseenTotal - 1, 'the seen item drops out of the unseen view');
+  await page.locator('#unseenFilter').click();
+  await page.waitForTimeout(400);
+
+  step('shortcuts: ? opens help, / focuses the search box');
+  // Shortcuts are ignored while a select/input has focus.
+  await page.locator('.gallery-heading h1').click();
+  await page.keyboard.press('?');
+  await page.waitForSelector('#shortcutsDialog[open]');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+  assert.equal(await page.locator('#shortcutsDialog').evaluate((node) => node.open), false);
+  await page.keyboard.press('/');
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'searchInput');
+  await page.keyboard.press('Escape');
+  await page.locator('#searchInput').blur();
+
+  step('slideshow: advances the lightbox and stops on close');
+  await page.locator('.photo-card').first().click();
+  await page.waitForSelector('#lightbox[open]');
+  const captionBefore = await page.locator('#lightboxCaption').textContent();
+  await page.locator('#slideshowButton').click();
+  await page.waitForFunction(
+    (before) => document.querySelector('#lightboxCaption').textContent !== before,
+    captionBefore,
+    { timeout: 8000 },
+  );
+  assert.equal(await page.locator('#slideshowButton').evaluate((node) => node.classList.contains('active')), true);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(300);
+  assert.equal(await page.locator('#slideshowButton').evaluate((node) => node.classList.contains('active')), false);
 }

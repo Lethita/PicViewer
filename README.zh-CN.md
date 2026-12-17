@@ -8,7 +8,7 @@
 
 ## 启动
 
-正式版本可从 [GitHub Releases](https://github.com/Lethita/PicViewer/releases) 下载，推荐使用 NSIS `.exe` 安装包。推送与应用版本一致的 `v*` 标签时，GitHub Actions 会自动构建并发布安装包。
+正式版本可从 [GitHub Releases](https://github.com/Lethita/PicViewer/releases) 下载，推荐使用 NSIS `.exe` 安装包。每次推送到 `dev` 都会刷新一个 `beta` 预发布包：版本号是下一个补丁号加 `-dev`（如 `PicViewer-0.0.3-dev-windows-x64-setup.exe`，仅 NSIS），想提前试用未发布改动可以直接下载它。推送与应用版本一致的 `v*` 标签时，GitHub Actions 会自动构建并发布安装包。
 
 不想构建桌面端时，任何平台都可以直接启动内置静态服务：
 
@@ -29,9 +29,13 @@ Windows 用户也可以双击 `start.cmd`，它只依赖 Windows 自带的 Power
 - 添加和移除多个本地目录，可按图库单独启用或停用
 - **桌面端使用原生目录访问**：通过系统选择框打开目录并以路径记忆，不再每次启动都弹授权，文件变化时自动重新索引
 - 创建、切换和删除多个独立图库
-- 递归发现 JPG、PNG、GIF、WebP、BMP、AVIF、SVG 图片
+- 按文件名搜索、按类型/目录筛选、按随机/最新修改/名称/收藏时间排序
+- 收藏按图库隔离；「只看未看过」标记与重置；幻灯片模式；`?` 快捷键帮助
+- 递归发现 JPG、PNG、GIF、WebP、BMP、AVIF、SVG 图片，以及 MP4、M4V、MOV、WebM、MKV、AVI 视频
+- 视频在灯箱中用原生控件播放（空格切换播放/暂停）；网格卡片显示首帧海报与时长。浏览器版用 canvas 截帧；桌面版在 PATH 中存在 `ffmpeg` 时用它生成海报，否则显示占位卡片
 - 随机瀑布流与滚动分批加载
 - 大图预览、缩放（可拖拽平移）、全屏及键盘切换
+- 查找重复：按内容哈希（大小 + 首尾 SHA-256，再全文件 SHA-256）找完全相同的副本，按感知哈希（64 位 dHash）找视觉相似；可一键从图库隐藏，**不会删除文件**
 - 使用 IndexedDB 记住目录授权句柄和缩略图；目录索引分片缓存，二次启动几乎立刻出图而不必全量重扫
 - 缩略图在后台线程生成（桌面端为 Rust，浏览器端为 Web Worker），按实际列宽分档，并按字节预算自动淘汰
 - 支持中英文界面

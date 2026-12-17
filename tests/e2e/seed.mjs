@@ -79,6 +79,77 @@ export async function seedGallery(page, options = {}) {
   );
 }
 
+/**
+ * Records a tiny WebM into an OPFS folder using MediaRecorder (no binary
+ * fixture in the repo; Chrome can encode VP8 in headless mode).
+ */
+export async function addTestVideo(page, { folderName = 'travel', name = 'clip.webm', milliseconds = 700 } = {}) {
+  await page.evaluate(
+    async ({ folderName, name, milliseconds }) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 320;
+      canvas.height = 180;
+      const context = canvas.getContext('2d');
+      let tick = 0;
+      const timer = setInterval(() => {
+        tick += 24;
+        context.fillStyle = `hsl(${tick % 360}, 70%, 50%)`;
+        context.fillRect(0, 0, canvas.width, canvas.height);
+      }, 33);
+
+      const mimeType = ['video/webm;codecs=vp8', 'video/webm'].find((type) => MediaRecorder.isTypeSupported(type));
+      const recorder = new MediaRecorder(canvas.captureStream(30), { mimeType });
+      const chunks = [];
+      recorder.ondataavailable = (event) => event.data.size && chunks.push(event.data);
+      recorder.start();
+      await new Promise((resolve) => setTimeout(resolve, milliseconds));
+      await new Promise((resolve) => {
+        recorder.onstop = resolve;
+        recorder.stop();
+      });
+      clearInterval(timer);
+
+      const root = await navigator.storage.getDirectory();
+      const folder = await root.getDirectoryHandle(folderName, { create: true });
+      const handle = await folder.getFileHandle(name, { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(new Blob(chunks, { type: mimeType }));
+      await writable.close();
+    },
+    { folderName, name, milliseconds },
+  );
+}
+
+/** Writes a byte-identical pair and a re-encoded copy of the same picture. */
+export async function addDuplicateImages(page, { folderName = 'travel' } = {}) {
+  await page.evaluate(async (folder) => {
+    const paint = async (width, height, quality) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext('2d');
+      const gradient = context.createLinearGradient(0, 0, width, height);
+      gradient.addColorStop(0, '#101010');
+      gradient.addColorStop(1, '#f0f0f0');
+      context.fillStyle = gradient;
+      context.fillRect(0, 0, width, height);
+      return new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+    };
+    const root = await navigator.storage.getDirectory();
+    const directory = await root.getDirectoryHandle(folder, { create: true });
+    const write = async (name, blob) => {
+      const handle = await directory.getFileHandle(name, { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+    };
+    const original = await paint(320, 240, 0.8);
+    await write('dup-a.jpg', original);
+    await write('dup-b.jpg', original);
+    await write('similar.jpg', await paint(320, 240, 0.35));
+  }, folderName);
+}
+
 /** Thumbnail cache facts: tiers, byte budget bookkeeping and stored dimensions. */
 export function thumbnailCacheInfo(page) {
   return page.evaluate(async () => {
@@ -114,6 +185,38 @@ export function thumbnailCacheInfo(page) {
       totalBytes: values.reduce((sum, value) => sum + (value.bytes ?? value.blob.size), 0),
       hasBytesField: values.every((value) => typeof value.bytes === 'number'),
     };
+  });
+}
+
+/** Favorites records from IndexedDB (one per gallery + image). */
+export function favoriteRecords(page) {
+  return page.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('shiguang-db');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    return new Promise((resolve, reject) => {
+      const request = db.transaction('favorites', 'readonly').objectStore('favorites').getAll();
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  });
+}
+
+/** Number of entries in the "already seen" store. */
+export function seenCount(page) {
+  return page.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('shiguang-db');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    return new Promise((resolve, reject) => {
+      const request = db.transaction('seen', 'readonly').objectStore('seen').count();
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
   });
 }
 
