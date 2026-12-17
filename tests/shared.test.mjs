@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import {
   IMAGE_EXTENSIONS,
   VIDEO_EXTENSIONS,
+  filterImages,
   cacheKeyFor,
   clamp,
   columnCountFor,
@@ -28,6 +29,7 @@ import {
   shortestColumn,
   shuffle,
   sizeCollisions,
+  sortImages,
   thumbKeyFor,
   thumbnailWidthFor,
 } from '../shared.js';
@@ -276,4 +278,37 @@ test('devVersion bumps the patch and appends -dev', () => {
   assert.equal(devVersion('1.2.9'), '1.2.10-dev');
   assert.equal(devVersion('0.0.3-dev'), '0.0.3-dev', 'an existing suffix is left alone');
   assert.equal(devVersion('0.1.0-rc1'), '0.1.0-rc1');
+});
+
+const sampleImages = [
+  { key: 'a', name: 'Beach.jpg', relativePath: 'Beach.jpg', kind: 'image', directoryId: 'dir-1', lastModified: 300 },
+  { key: 'b', name: 'alpha.jpg', relativePath: 'sub/alpha.jpg', kind: 'image', directoryId: 'dir-2', lastModified: 100 },
+  { key: 'c', name: 'clip.webm', relativePath: 'clip.webm', kind: 'video', directoryId: 'dir-1', lastModified: 200 },
+];
+
+test('filterImages applies query, kind, folder, favorites and unseen', () => {
+  const base = { query: '', kind: 'all', directoryId: 'all', favoritesOnly: false, unseenOnly: false };
+  assert.equal(filterImages(sampleImages, base).length, 3);
+  assert.deepEqual(filterImages(sampleImages, { ...base, query: 'beach' }).map((i) => i.key), ['a']);
+  assert.deepEqual(filterImages(sampleImages, { ...base, query: 'SUB' }).map((i) => i.key), ['b']);
+  assert.deepEqual(filterImages(sampleImages, { ...base, kind: 'video' }).map((i) => i.key), ['c']);
+  assert.deepEqual(filterImages(sampleImages, { ...base, directoryId: 'dir-1' }).map((i) => i.key), ['a', 'c']);
+  assert.deepEqual(
+    filterImages(sampleImages, { ...base, favoritesOnly: true }, { favorites: new Set(['b']) }).map((i) => i.key),
+    ['b'],
+  );
+  assert.deepEqual(
+    filterImages(sampleImages, { ...base, unseenOnly: true }, { seen: new Set(['a']) }).map((i) => i.key),
+    ['b', 'c'],
+  );
+});
+
+test('sortImages orders by newest, name, favorites and shuffle', () => {
+  assert.deepEqual(sortImages(sampleImages, 'newest').map((i) => i.key), ['a', 'c', 'b']);
+  assert.deepEqual(sortImages(sampleImages, 'name', { locale: 'en' }).map((i) => i.key), ['b', 'a', 'c']);
+  const order = new Map([['a', 10], ['b', 30], ['c', 20]]);
+  assert.deepEqual(sortImages(sampleImages, 'favorited', { favoritesOrder: order }).map((i) => i.key), ['b', 'c', 'a']);
+  assert.deepEqual(sortImages(sampleImages, 'random', { random: () => 0 }).map((i) => i.key), ['b', 'c', 'a']);
+  // The input array is never mutated.
+  assert.deepEqual(sampleImages.map((i) => i.key), ['a', 'b', 'c']);
 });

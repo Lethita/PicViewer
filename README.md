@@ -29,6 +29,8 @@ If PicViewer is already running on the default port, the launcher opens the exis
 - Add and remove multiple local folders, enable or disable them per gallery
 - **Native folder access on desktop**: folders are opened by the OS picker and remembered as paths, so there is no browser permission prompt on every launch, and folders are rescanned automatically when files change
 - Create, switch and delete independent galleries
+- Search by name, filter by type/folder, sort by shuffle, newest, name or date favorited
+- Per-gallery favorites, “unseen only” tracking with reset, slideshow mode, and a `?` shortcuts help
 - Recursively discover JPG, PNG, GIF, WebP, BMP, AVIF, and SVG images, plus MP4, M4V, MOV, WebM, MKV and AVI videos
 - Videos play in the lightbox with native controls (Space toggles playback); grid cards show a poster frame and duration. The browser build draws the poster with canvas; the desktop build asks `ffmpeg` when it is on PATH and otherwise shows a placeholder card
 - Randomized masonry layout with incremental loading

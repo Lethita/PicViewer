@@ -188,6 +188,38 @@ export function thumbnailCacheInfo(page) {
   });
 }
 
+/** Favorites records from IndexedDB (one per gallery + image). */
+export function favoriteRecords(page) {
+  return page.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('shiguang-db');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    return new Promise((resolve, reject) => {
+      const request = db.transaction('favorites', 'readonly').objectStore('favorites').getAll();
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  });
+}
+
+/** Number of entries in the "already seen" store. */
+export function seenCount(page) {
+  return page.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('shiguang-db');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    return new Promise((resolve, reject) => {
+      const request = db.transaction('seen', 'readonly').objectStore('seen').count();
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  });
+}
+
 /** Index store keys, to prove the scan index is sharded. */
 export function indexKeys(page) {
   return page.evaluate(async () => {

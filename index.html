@@ -26,6 +26,7 @@
             <button id="newGalleryButton" class="new-gallery-item" type="button" role="menuitem"><span aria-hidden="true">＋</span><span data-i18n="newGallery">新建图库</span></button>
           </div>
         </div>
+        <button id="shortcutsButton" class="icon-button" type="button" data-i18n-aria="shortcuts" data-i18n-title="shortcuts" aria-label="快捷键" title="快捷键">?</button>
         <button id="languageButton" class="language-button" type="button" aria-label="Switch language">EN</button>
         <span id="imageCount" class="count">尚未添加图片</span>
         <button id="favoriteFilter" class="icon-button" type="button" disabled data-i18n-aria="favoritesOnly" data-i18n-title="favoritesOnly" aria-label="只看收藏" title="只看收藏">♡</button>
@@ -46,6 +47,23 @@
             <h1 data-i18n="images">图片</h1>
           </div>
           <div class="heading-actions"><button id="duplicatesButton" class="text-button" type="button" data-i18n="duplicates">重复图片</button><button id="refreshButton" class="text-button" type="button" data-i18n="refresh">刷新索引</button><button id="manageButton" class="text-button" type="button" data-i18n="manage">管理目录</button></div>
+        </div>
+        <div class="gallery-toolbar">
+          <input id="searchInput" class="text-input toolbar-search" type="search" autocomplete="off" data-i18n-placeholder="searchPlaceholder" placeholder="搜索文件名" />
+          <select id="kindFilter" class="toolbar-select">
+            <option value="all" data-i18n="kindAll">全部类型</option>
+            <option value="image" data-i18n="kindImages">仅图片</option>
+            <option value="video" data-i18n="kindVideos">仅视频</option>
+          </select>
+          <select id="directoryFilter" class="toolbar-select"></select>
+          <select id="sortSelect" class="toolbar-select">
+            <option value="random" data-i18n="sortRandom">随机</option>
+            <option value="newest" data-i18n="sortNewest">最新修改</option>
+            <option value="name" data-i18n="sortName">名称</option>
+            <option value="favorited" data-i18n="sortFavorited">收藏时间</option>
+          </select>
+          <button id="unseenFilter" class="chip-button" type="button" aria-pressed="false" data-i18n="unseenOnly">只看未看过</button>
+          <button id="resetSeenButton" class="text-button" type="button" data-i18n="resetSeen" hidden>重置已看</button>
         </div>
         <div id="galleryEmpty" class="gallery-empty" hidden>
           <p id="galleryEmptyText">还没有关联图片目录</p>
@@ -71,6 +89,20 @@
       </form>
     </dialog>
 
+    <dialog id="shortcutsDialog" class="dialog dialog-compact">
+      <div class="dialog-head"><div><p class="eyebrow" data-i18n="shortcuts">快捷键</p><h2 data-i18n="shortcutsTitle">快捷键</h2></div><button class="close-button" type="button" data-close="shortcutsDialog" data-i18n-aria="close" aria-label="关闭">×</button></div>
+      <dl class="shortcuts-list">
+        <div><dt><kbd>/</kbd></dt><dd data-i18n="shortcutSearch">聚焦搜索框</dd></div>
+        <div><dt><kbd>?</kbd></dt><dd data-i18n="shortcutHelp">打开 / 关闭快捷键</dd></div>
+        <div><dt><kbd>←</kbd> <kbd>→</kbd> <kbd>J</kbd> <kbd>K</kbd></dt><dd data-i18n="shortcutPrev">上一张 / 下一张</dd></div>
+        <div><dt><kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd></dt><dd data-i18n="shortcutZoom">放大 / 缩小 / 重置</dd></div>
+        <div><dt><kbd>F</kbd></dt><dd data-i18n="shortcutFavorite">收藏当前图片</dd></div>
+        <div><dt><kbd>Space</kbd></dt><dd data-i18n="shortcutPlay">播放 / 暂停视频</dd></div>
+        <div><dt><kbd>S</kbd></dt><dd data-i18n="shortcutSlideshow">幻灯片开关</dd></div>
+        <div><dt><kbd>Esc</kbd></dt><dd data-i18n="shortcutClose">关闭灯箱 / 弹窗</dd></div>
+      </dl>
+    </dialog>
+
     <dialog id="duplicatesDialog" class="dialog dialog-wide">
       <div class="dialog-head"><div><p class="eyebrow" data-i18n="duplicates">重复图片</p><h2 data-i18n="duplicatesTitle">查找重复</h2></div><button class="close-button" type="button" data-close="duplicatesDialog" data-i18n-aria="close" aria-label="关闭">×</button></div>
       <p id="duplicatesStatus" class="duplicates-status"></p>
@@ -90,6 +122,7 @@
         <button id="zoomOut" type="button" data-i18n-aria="zoomOut" aria-label="缩小">−</button>
         <button id="favoriteImage" type="button" data-i18n-aria="favorite" aria-label="收藏">♡</button>
         <button id="zoomIn" type="button" data-i18n-aria="zoomIn" aria-label="放大">＋</button>
+        <button id="slideshowButton" type="button" aria-pressed="false" data-i18n-aria="slideshow" data-i18n-title="slideshow" aria-label="幻灯片" title="幻灯片">▷</button>
         <button id="fullscreenImage" type="button" data-i18n-aria="fullscreen" aria-label="全屏">⛶</button>
       </div>
       <button id="nextImage" class="nav-button next" type="button" data-i18n-aria="next" aria-label="下一张">›</button>

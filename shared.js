@@ -275,3 +275,48 @@ export function groupSimilarImages(items, { maxDistance = 6, maxAspectDelta = 0.
   }
   return groups;
 }
+
+/* -------------------------------------------------------------------------- */
+/* gallery view (filters + sorting)                                           */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Filters gallery images for the toolbar state.
+ * @param {Array<{key:string,name:string,relativePath?:string,kind?:string,directoryId?:string}>} images
+ * @param {{query?:string,kind?:string,directoryId?:string,favoritesOnly?:boolean,unseenOnly?:boolean}} view
+ * @param {{favorites?:Set<string>,seen?:Set<string>}} sets
+ */
+export function filterImages(images, view, { favorites, seen } = {}) {
+  const needle = (view.query || '').trim().toLowerCase();
+  return images.filter((image) => {
+    if (view.kind && view.kind !== 'all' && (image.kind || 'image') !== view.kind) return false;
+    if (view.directoryId && view.directoryId !== 'all' && image.directoryId !== view.directoryId) return false;
+    if (view.favoritesOnly && !(favorites && favorites.has(image.key))) return false;
+    if (view.unseenOnly && seen && seen.has(image.key)) return false;
+    if (needle) {
+      const haystack = `${image.name}\n${image.relativePath || ''}`.toLowerCase();
+      if (!haystack.includes(needle)) return false;
+    }
+    return true;
+  });
+}
+
+/** Orders a filtered list for the selected mode (`random` is the default). */
+export function sortImages(images, mode, { random = Math.random, locale = 'en', favoritesOrder } = {}) {
+  const list = [...images];
+  switch (mode) {
+    case 'newest':
+      return list.sort((left, right) => (right.lastModified || 0) - (left.lastModified || 0));
+    case 'name':
+      return list.sort((left, right) => left.name.localeCompare(right.name, locale));
+    case 'favorited': {
+      const order = favoritesOrder || new Map();
+      return list.sort(
+        (left, right) =>
+          (order.get(right.key) || 0) - (order.get(left.key) || 0) || left.name.localeCompare(right.name, locale),
+      );
+    }
+    default:
+      return shuffle(list, random);
+  }
+}

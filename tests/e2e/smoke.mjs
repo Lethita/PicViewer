@@ -3,7 +3,15 @@
 
 import assert from 'node:assert/strict';
 
-import { addDuplicateImages, addTestVideo, indexKeys, seedGallery, thumbnailCacheInfo } from './seed.mjs';
+import {
+  addDuplicateImages,
+  addTestVideo,
+  favoriteRecords,
+  indexKeys,
+  seedGallery,
+  seenCount,
+  thumbnailCacheInfo,
+} from './seed.mjs';
 
 const IMAGE_COUNT = 11; // 10 root images + 1 nested, `notes.txt` ignored
 
@@ -94,7 +102,10 @@ export async function runSmoke(page, { log = console.log } = {}) {
 
   await page.locator('#favoriteImage').click();
   assert.equal(await page.locator('#favoriteImage').evaluate((node) => node.classList.contains('active')), true);
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('favorites')).length), 1);
+  const favorites = await favoriteRecords(page);
+  assert.equal(favorites.length, 1);
+  assert.equal(favorites[0].galleryId, 'default', 'favorites are scoped to the active gallery');
+  assert.ok(favorites[0].addedAt > 0);
 
   step('lightbox: closing restores focus and releases the original-size URL');
   await page.keyboard.press('Escape');
@@ -193,7 +204,7 @@ export async function runSmoke(page, { log = console.log } = {}) {
   await page.waitForTimeout(600);
   assert.equal(await page.locator('#galleryEmpty').isVisible(), true);
   assert.equal(await page.locator('#imageCount').textContent(), '尚未添加图片');
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('favorites') || '[]').length), 0);
+  assert.equal((await favoriteRecords(page)).length, 0, 'removing a folder prunes its favorites');
   assert.deepEqual(await indexKeys(page), []);
   assert.equal((await thumbnailCacheInfo(page)).count, 0);
 
@@ -310,4 +321,93 @@ export async function runSmoke(page, { log = console.log } = {}) {
   await page.keyboard.press('Escape');
   await page.waitForTimeout(200);
   assert.equal(await page.locator('#duplicatesDialog').evaluate((node) => node.open), false);
+
+  // ----------------------------------------------------------- gallery view --
+  step('view: search, kind filter and name sort');
+  await page.fill('#searchInput', 'dup-');
+  await page.waitForTimeout(400);
+  const searched = await page.locator('.photo-card .photo-meta').allTextContents();
+  assert.deepEqual([...searched].sort(), ['dup-a.jpg', 'dup-b.jpg']);
+
+  await page.fill('#searchInput', '');
+  await page.waitForTimeout(400);
+  await page.selectOption('#kindFilter', 'video');
+  await page.waitForTimeout(400);
+  assert.equal(await page.locator('.photo-card').count(), 1);
+  assert.equal(await page.locator('.photo-card.is-video').count(), 1);
+  await page.selectOption('#kindFilter', 'all');
+  await page.waitForTimeout(300);
+
+  await page.selectOption('#sortSelect', 'name');
+  await page.waitForTimeout(400);
+  // Cards live in columns, so compare by insertion index rather than DOM order.
+  const sortedNames = await page.evaluate(() =>
+    [...document.querySelectorAll('.photo-card')]
+      .sort((left, right) => Number(left.dataset.index) - Number(right.dataset.index))
+      .map((card) => card.querySelector('.photo-meta').textContent),
+  );
+  assert.deepEqual(sortedNames, [...sortedNames].sort((a, b) => a.localeCompare(b, 'en')), 'name sort');
+  await page.selectOption('#sortSelect', 'random');
+  await page.waitForTimeout(300);
+
+  const folderOptions = await page.locator('#directoryFilter option').allTextContents();
+  assert.ok(folderOptions.length >= 2, 'the folder filter lists "all" plus the gallery folders');
+
+  step('view: unseen tracking, filter and reset');
+  await page.waitForTimeout(600); // let any pending seen flush finish
+  const seenBeforeReset = await seenCount(page);
+  assert.ok(seenBeforeReset >= 1, 'opening the lightbox records the image as seen');
+
+  await page.locator('#resetSeenButton').click();
+  await page.waitForTimeout(500);
+  assert.equal(await seenCount(page), 0, 'reset clears the stored seen history');
+  assert.equal(await page.locator('#resetSeenButton').isVisible(), false);
+
+  await page.locator('#unseenFilter').click();
+  await page.waitForTimeout(500);
+  const unseenTotal = await page.locator('.photo-card').count();
+  assert.ok(unseenTotal > 0, 'after a reset every item is unseen');
+
+  await page.locator('.photo-card').first().click();
+  await page.waitForSelector('#lightbox[open]');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(700);
+  assert.equal(await seenCount(page), 1, 'opening an item marks it seen');
+  assert.equal(await page.locator('#resetSeenButton').isVisible(), true);
+
+  await page.locator('#unseenFilter').click();
+  await page.waitForTimeout(300);
+  await page.locator('#unseenFilter').click();
+  await page.waitForTimeout(500);
+  assert.equal(await page.locator('.photo-card').count(), unseenTotal - 1, 'the seen item drops out of the unseen view');
+  await page.locator('#unseenFilter').click();
+  await page.waitForTimeout(400);
+
+  step('shortcuts: ? opens help, / focuses the search box');
+  // Shortcuts are ignored while a select/input has focus.
+  await page.locator('.gallery-heading h1').click();
+  await page.keyboard.press('?');
+  await page.waitForSelector('#shortcutsDialog[open]');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+  assert.equal(await page.locator('#shortcutsDialog').evaluate((node) => node.open), false);
+  await page.keyboard.press('/');
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'searchInput');
+  await page.keyboard.press('Escape');
+  await page.locator('#searchInput').blur();
+
+  step('slideshow: advances the lightbox and stops on close');
+  await page.locator('.photo-card').first().click();
+  await page.waitForSelector('#lightbox[open]');
+  const captionBefore = await page.locator('#lightboxCaption').textContent();
+  await page.locator('#slideshowButton').click();
+  await page.waitForFunction(
+    (before) => document.querySelector('#lightboxCaption').textContent !== before,
+    captionBefore,
+    { timeout: 8000 },
+  );
+  assert.equal(await page.locator('#slideshowButton').evaluate((node) => node.classList.contains('active')), true);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(300);
+  assert.equal(await page.locator('#slideshowButton').evaluate((node) => node.classList.contains('active')), false);
 }

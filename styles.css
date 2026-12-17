@@ -227,6 +227,60 @@ h1 {
   gap: 20px;
 }
 
+.gallery-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: clamp(14px, 1.6vw, 20px);
+}
+
+.toolbar-search {
+  flex: 1 1 220px;
+  min-width: 160px;
+  max-width: 340px;
+  min-height: 38px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+.toolbar-select {
+  min-height: 38px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.chip-button {
+  min-height: 38px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 99px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background .15s, color .15s, border-color .15s;
+}
+
+.chip-button:hover {
+  color: var(--ink);
+  background: var(--panel);
+}
+
+.chip-button.active {
+  color: var(--lime-ink);
+  background: var(--lime);
+  border-color: var(--lime);
+  font-weight: 600;
+}
+
 .gallery-empty {
   min-height: 42vh;
   display: grid;
@@ -966,6 +1020,45 @@ h1 {
 
 .zoom-tools button.active {
   color: var(--lime);
+}
+
+.shortcuts-list {
+  margin: 0;
+  display: grid;
+  gap: 10px;
+}
+
+.shortcuts-list > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.shortcuts-list dt {
+  margin: 0;
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.shortcuts-list dd {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: right;
+}
+
+kbd {
+  display: inline-block;
+  min-width: 22px;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: #22231f;
+  color: var(--ink);
+  font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  text-align: center;
 }
 
 /* ---------------------------------------------------------- toast / drop -- */
