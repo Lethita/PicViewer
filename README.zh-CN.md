@@ -74,7 +74,13 @@ cd src-tauri && cargo test && cargo clippy --all-targets -- -D warnings
 
 ```
 index.html, styles.css     界面与主题
-app.js                     图库、扫描、缩略图、灯箱
+app.js                     入口：语言、全局快捷键、启动
+state.js                   共享状态、DOM 引用、小工具
+db.js                      IndexedDB：图库、目录源、收藏、已看、缩略图、索引
+media.js                   文件访问、缩略图/封面生成、内容哈希
+gallery.js                 扫描、图库加载、瀑布流、工具栏
+lightbox.js                灯箱：缩放/平移、视频、幻灯片、全屏
+duplicates.js              重复检测、对比视图、文件处置
 i18n.js                    中英文词典（由单元测试校验）
 shared.js                  纯函数工具（同时被单元测试引用）
 native.js                  Tauri 桥接（原生目录、缩略图、目录监听）
@@ -87,6 +93,8 @@ tests/                     单元测试 + Playwright 端到端测试
 src-tauri/src/library.rs   原生扫描、缩略图、目录监听
 src-tauri/src/watch.rs     去抖后的文件系统事件泵
 ```
+
+模块之间是单向依赖链：`state -> db -> media -> lightbox -> gallery -> duplicates -> app`。
 
 桌面端由 Rust 负责打开目录、扫描与缩略图；浏览器端回退到 File System Access API。端到端测试同时覆盖两条链路（原生桥接用 OPFS 做契约级 mock，见 `tests/e2e/native-mock.mjs`）。
 

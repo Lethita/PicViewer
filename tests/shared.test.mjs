@@ -21,8 +21,6 @@ import {
   groupSimilarImages,
   hammingDistanceHex,
   isFlatGrid,
-  isImageName,
-  isMediaName,
   mediaKindFor,
   planThumbnailEvictions,
   sameImageSet,
@@ -44,8 +42,10 @@ test('mediaKindFor classifies images, videos and everything else', () => {
   assert.equal(mediaKindFor('a.webm'), 'video');
   assert.equal(mediaKindFor('notes.txt'), null);
   assert.equal(mediaKindFor('a.webp'), 'image');
-  assert.equal(isMediaName('clip.mkv'), true);
-  assert.equal(isImageName('clip.mkv'), false);
+  assert.equal(mediaKindFor('holiday.raw'), null);
+  assert.equal(mediaKindFor('no-extension'), null);
+  assert.equal(mediaKindFor('.gitignore'), null);
+  assert.equal(mediaKindFor('archive.tar.gz'), null);
 });
 
 test('the Rust extension lists stay in sync with shared.js', () => {
@@ -68,15 +68,6 @@ test('formatDuration renders m:ss and h:mm:ss', () => {
   assert.equal(formatDuration(90), '1:30');
   assert.equal(formatDuration(3600), '1:00:00');
   assert.equal(formatDuration(3725), '1:02:05');
-});
-
-test('isImageName handles supported extensions case-insensitively', () => {
-  assert.equal(isImageName('a.JPG'), true);
-  assert.equal(isImageName('holiday.raw'), false);
-  assert.equal(isImageName('no-extension'), false);
-  assert.equal(isImageName('.gitignore'), false);
-  assert.equal(isImageName('archive.tar.gz'), false);
-  assert.equal(isImageName('anim.svg'), true);
 });
 
 test('shuffle keeps every item and never mutates the source', () => {

@@ -18,16 +18,6 @@ export function mediaKindFor(name) {
   return null;
 }
 
-/** @param {string} name */
-export function isImageName(name) {
-  return mediaKindFor(name) === 'image';
-}
-
-/** @param {string} name */
-export function isMediaName(name) {
-  return mediaKindFor(name) !== null;
-}
-
 /** `90` -> `1:30`, `3600` -> `1:00:00`, invalid input -> `''`. */
 export function formatDuration(seconds) {
   if (!Number.isFinite(seconds) || seconds <= 0) return '';
@@ -77,7 +67,7 @@ export function clamp(value, min, max) {
  * Thumbnail widths are bucketed so a 5 column 1x desktop does not decode and
  * store 720px images for 250px cards. The tiers cover 1x/2x for 2-5 columns.
  */
-export const THUMBNAIL_TIERS = Object.freeze([320, 480, 720]);
+const THUMBNAIL_TIERS = Object.freeze([320, 480, 720]);
 
 /** Smallest tier that still covers `cssWidth * devicePixelRatio`, capped at the largest tier. */
 export function thumbnailWidthFor(cssWidth, devicePixelRatio = 1, tiers = THUMBNAIL_TIERS) {
