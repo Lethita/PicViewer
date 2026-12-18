@@ -95,6 +95,21 @@ export function revealInFolder(path) {
   return invoke('reveal_in_folder', { path });
 }
 
+/**
+ * Native window fullscreen (desktop). Resolves false when the window API is not
+ * available so the caller can fall back to the Fullscreen API.
+ */
+export async function setWindowFullscreen(fullscreen) {
+  const win = tauri?.window?.getCurrentWindow?.();
+  if (!win?.setFullscreen) return false;
+  try {
+    await win.setFullscreen(fullscreen);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** `asset:` URL for an original file (scoped through `allow_folder`). */
 export function fileUrl(path) {
   return tauri.core.convertFileSrc(path);

@@ -220,6 +220,13 @@ export async function installNativeMock(page) {
           return blobUrls.get(path);
         },
       },
+      window: {
+        getCurrentWindow: () => ({
+          setFullscreen: async (value) => {
+            calls.push({ command: 'window_set_fullscreen', args: { value } });
+          },
+        }),
+      },
       event: {
         listen: async (event, handler) => {
           if (!listeners.has(event)) listeners.set(event, new Set());
@@ -556,4 +563,23 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   assert.equal(await page.locator('#compareDialog').evaluate((node) => node.open), false, 'the group is gone after trashing');
   await page.keyboard.press('Escape');
   await page.waitForTimeout(200);
+
+  step('native: slideshow uses window fullscreen and restores it on close');
+  await page.locator('.photo-card').first().click();
+  await page.waitForSelector('#lightbox[open]');
+  await page.locator('#slideshowButton').click();
+  await page.waitForFunction(
+    () => window.__mockCalls.some((call) => call.command === 'window_set_fullscreen' && call.args.value === true),
+    null,
+    { timeout: 5000 },
+  );
+  assert.equal(await page.locator('#slideshowButton').evaluate((node) => node.classList.contains('active')), true);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(
+    () => window.__mockCalls.some((call) => call.command === 'window_set_fullscreen' && call.args.value === false),
+    null,
+    { timeout: 5000 },
+  );
+  assert.equal(await page.locator('#slideshowButton').evaluate((node) => node.classList.contains('active')), false);
+  assert.equal(await page.locator('#lightbox').evaluate((node) => node.open), false);
 }
