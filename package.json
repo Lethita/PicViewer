@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.19.0",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "scripts": {
     "start": "node scripts/serve.mjs --open",
     "dev": "tauri dev",
