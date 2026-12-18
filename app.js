@@ -1625,6 +1625,83 @@ async function videoPosterFromFile(file, width) {
   }
 }
 
+let videoPosterUnavailable = false;
+const coverUrls = new Map();
+
+async function requestVideoPoster(path, width) {
+  if (videoPosterUnavailable) return null;
+  try {
+    return await native.videoPoster(path, width);
+  } catch (error) {
+    if (String(error).includes('ffmpeg unavailable')) videoPosterUnavailable = true;
+    return null;
+  }
+}
+
+/** Persistent URL for an inline <video> cover (browser build creates a blob URL). */
+async function coverUrlFor(image) {
+  if (image.absolutePath) return `${native.fileUrl(image.absolutePath)}#t=0.1`;
+  if (coverUrls.has(image.cacheKey)) return `${coverUrls.get(image.cacheKey)}#t=0.1`;
+  const file = await fileFor(image).catch(() => null);
+  if (!file) return null;
+  const url = URL.createObjectURL(file);
+  coverUrls.set(image.cacheKey, url);
+  return `${url}#t=0.1`;
+}
+
+/**
+ * Fallback cover when no poster image can be produced (no ffmpeg, or a codec
+ * the canvas grab cannot decode): let the webview render the video's own frame
+ * with `preload="metadata"` + a `#t=` fragment. No CORS/canvas involved.
+ */
+async function showVideoCover(image, card, version) {
+  const url = await coverUrlFor(image);
+  if (!url || !isLive(version, card)) return false;
+
+  const video = document.createElement('video');
+  video.className = 'video-cover';
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'metadata';
+  video.tabIndex = -1;
+  video.setAttribute('aria-hidden', 'true');
+
+  const ready = await new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(false), 4000);
+    video.addEventListener('loadeddata', () => finish(true), { once: true });
+    video.addEventListener('error', () => finish(false), { once: true });
+    video.src = url;
+  });
+
+  if (!ready || !isLive(version, card)) {
+    video.removeAttribute('src');
+    video.load();
+    return false;
+  }
+
+  const shell = card.querySelector('.image-shell');
+  if (!shell) return false;
+  shell.appendChild(video);
+  if (video.videoWidth && video.videoHeight) {
+    image.width = video.videoWidth;
+    image.height = video.videoHeight;
+    applyAspect(image, card);
+  }
+  card.classList.add('is-loaded', 'has-cover');
+  if (Number.isFinite(video.duration) && video.duration > 0) {
+    image.duration = video.duration;
+    setDurationBadge(card, video.duration);
+  }
+  return true;
+}
+
 async function loadVideoPreview({ image, card, version, width, thumbKey }) {
   const reuse = objectUrlFor(thumbKey) ?? (isLoadedThumb(image) ? objectUrlFor(image.thumb.key) : null);
   if (reuse) {
@@ -1649,7 +1726,7 @@ async function loadVideoPreview({ image, card, version, width, thumbKey }) {
   }
 
   let poster = null;
-  if (image.absolutePath) poster = await native.videoPoster(image.absolutePath, width).catch(() => null);
+  if (image.absolutePath) poster = await requestVideoPoster(image.absolutePath, width);
   else {
     const file = await fileFor(image).catch(() => null);
     if (file) poster = await videoPosterFromFile(file, width).catch(() => null);
@@ -1664,8 +1741,10 @@ async function loadVideoPreview({ image, card, version, width, thumbKey }) {
     image.thumb = { key: thumbKey, url };
     paintCard(image, card, version, url);
     putThumbnail(thumbKey, poster, width);
+  } else if (await showVideoCover(image, card, version)) {
+    // The webview rendered a frame itself (see showVideoCover).
   } else {
-    // No decoder available: placeholder card. The clip still plays in the lightbox.
+    // Last resort: placeholder card. The clip still plays in the lightbox.
     applyAspect(image, card, VIDEO_PLACEHOLDER_ASPECT[0], VIDEO_PLACEHOLDER_ASPECT[1]);
     card.classList.add('is-loaded', 'is-placeholder');
   }
@@ -3199,6 +3278,8 @@ window.addEventListener('resize', () => {
 });
 
 window.addEventListener('beforeunload', () => {
+  for (const url of coverUrls.values()) URL.revokeObjectURL(url);
+  coverUrls.clear();
   nativeSubscriptions.forEach((unsubscribe) => unsubscribe());
   nativeSubscriptions = [];
   revokeObjectUrls();

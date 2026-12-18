@@ -404,7 +404,7 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   assert.ok(after > before, 'a watcher event must trigger a rescan');
   log('  gallery picked up the new file without a manual refresh');
 
-  step('native: video folder (placeholder poster, playback through the asset URL)');
+  step('native: video folder (inline <video> cover without ffmpeg, playback through the asset URL)');
   await addTestVideo(page, { folderName: 'clips', name: 'clip.webm' });
   await page.evaluate(async () => {
     const db = await new Promise((resolve, reject) => {
@@ -432,7 +432,22 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
 
   assert.equal(await page.locator('.photo-card.is-video').count(), 1);
   const videoCard = page.locator('.photo-card.is-video');
-  assert.equal(await videoCard.evaluate((node) => node.classList.contains('is-placeholder')), true, 'no ffmpeg means a placeholder');
+  // video_poster fails in the mock (no ffmpeg) -> the card falls back to an
+  // inline <video> cover rendered by the webview instead of a bare placeholder.
+  await page.waitForFunction(
+    () => {
+      const video = document.querySelector('.photo-card.is-video .video-cover');
+      return video && video.readyState >= 2;
+    },
+    null,
+    { timeout: 10000 },
+  );
+  assert.equal(
+    await videoCard.evaluate((node) => node.classList.contains('is-placeholder')),
+    false,
+    'the inline cover replaces the placeholder',
+  );
+  assert.equal(await videoCard.evaluate((node) => node.classList.contains('has-cover')), true);
   assert.equal(await videoCard.locator('.video-play').isVisible(), true);
   await page.waitForFunction(
     () => /\d+:\d{2}/.test(document.querySelector('.photo-card.is-video .video-duration')?.textContent || ''),

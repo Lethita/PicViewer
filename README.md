@@ -32,7 +32,7 @@ If PicViewer is already running on the default port, the launcher opens the exis
 - Search by name, filter by type/folder, sort by shuffle, newest, name or date favorited
 - Per-gallery favorites, “unseen only” tracking with reset, slideshow mode, and a `?` shortcuts help
 - Recursively discover JPG, PNG, GIF, WebP, BMP, AVIF, and SVG images, plus MP4, M4V, MOV, WebM, MKV and AVI videos
-- Videos play in the lightbox with native controls (Space toggles playback); grid cards show a poster frame and duration. The browser build draws the poster with canvas; the desktop build asks `ffmpeg` when it is on PATH and otherwise shows a placeholder card
+- Videos play in the lightbox with native controls (Space toggles playback); grid cards show a poster frame and duration. The browser build draws the poster with canvas; the desktop build asks `ffmpeg` when it is on PATH. When no poster can be produced, the card falls back to an inline muted `<video>` element showing the video's own first frame, and only shows a placeholder when the codec is unsupported
 - Randomized masonry layout with incremental loading
 - Full-size preview, zoom with drag-to-pan, fullscreen mode, and keyboard navigation
 - Find duplicates across **all galleries**: byte-identical copies (size + edge SHA-256, then full SHA-256) and visually similar pictures (64-bit dHash); compare them side by side and hide, keep only one, move to the system trash (desktop) or reveal in the file manager

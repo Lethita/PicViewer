@@ -412,17 +412,23 @@ fn ffmpeg_poster(path: &Path, width: u32) -> Result<Vec<u8>, String> {
     // back to the very first frame for very short videos.
     for seek in ["0.5", "0"] {
         let mut command = std::process::Command::new("ffmpeg");
-        command.args(["-v", "error", "-ss", seek, "-i"]).arg(path).args([
-            "-frames:v",
-            "1",
-            "-vf",
-            &format!("scale={width}:-2"),
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "-",
-        ]);
+        // `-an -sn` drops audio/subtitles; the explicit pixel format matters for
+        // 10-bit / HDR sources where the mjpeg encoder would otherwise reject the
+        // frame (a common reason a few videos had no poster).
+        command
+            .args(["-v", "error", "-an", "-sn", "-ss", seek, "-i"])
+            .arg(path)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                &format!("scale={width}:-2,format=yuvj420p"),
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-",
+            ]);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
