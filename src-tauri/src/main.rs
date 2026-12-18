@@ -21,6 +21,8 @@ fn main() {
             library::video_poster,
             library::hash_files,
             library::dhash_files,
+            library::trash_files,
+            library::reveal_in_folder,
             library::allow_folder,
             library::watch_folder,
             library::unwatch_folder,

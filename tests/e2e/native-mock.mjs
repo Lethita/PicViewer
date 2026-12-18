@@ -166,6 +166,29 @@ export async function installNativeMock(page) {
           }
           return results;
         }
+        case 'trash_files': {
+          const results = [];
+          for (const path of args.paths) {
+            if (!files.has(path)) {
+              results.push('missing');
+              continue;
+            }
+            files.delete(path);
+            try {
+              const parts = path.split('/').filter(Boolean).slice(1);
+              const name = parts.pop();
+              let directory = await opfsRoot();
+              for (const part of parts) directory = await directory.getDirectoryHandle(part);
+              await directory.removeEntry(name);
+            } catch {
+              /* already gone */
+            }
+            results.push(null);
+          }
+          return results;
+        }
+        case 'reveal_in_folder':
+          return null;
         case 'video_poster':
           // Mirrors a machine without ffmpeg: the web layer must fall back to
           // the placeholder card and still play the clip in the lightbox.
@@ -489,4 +512,48 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   await page.waitForTimeout(400);
   assert.equal(await page.locator('.photo-card').count(), beforeHidden);
   await page.keyboard.press('Escape');
+
+  step('native: compare, keep-only and move-to-trash');
+  await page.locator('#duplicatesButton').click();
+  await page.waitForSelector('#duplicatesDialog[open]');
+  const nativeExact = page
+    .locator('.duplicate-group')
+    .filter({ has: page.locator('.duplicate-group-head', { hasText: '完全相同' }) })
+    .filter({ hasText: 'dup-a.jpg' });
+  await nativeExact.locator('.duplicate-group-compare').click();
+  await page.waitForSelector('#compareDialog[open]');
+  await page.waitForFunction(() => document.querySelectorAll('#compareBody .compare-pane').length === 2);
+  assert.match(await page.locator('#compareVerdict').textContent(), /内容完全一致/);
+
+  const firstPane = page.locator('.compare-pane').first();
+  await firstPane.locator('.text-button', { hasText: '只保留这张' }).click();
+  await page.waitForTimeout(300);
+  const hiddenRow = page
+    .locator('.duplicate-group')
+    .filter({ has: page.locator('.duplicate-group-head', { hasText: '完全相同' }) })
+    .locator('.duplicate-row.is-hidden');
+  assert.equal(await hiddenRow.count(), 1, 'keep-only hides the other member');
+  await page.locator('#compareDialog [data-close="compareDialog"]').click();
+  await page.waitForTimeout(150);
+
+  // restore, then trash the second copy from the compare view
+  await page.locator('#duplicatesRestoreButton').click();
+  await page.waitForTimeout(200);
+  await nativeExact.locator('.duplicate-group-compare').click();
+  await page.waitForSelector('#compareDialog[open]');
+  await page.waitForFunction(() => document.querySelectorAll('#compareBody .compare-pane').length === 2);
+  await page.locator('.compare-pane').nth(1).locator('.text-button.danger', { hasText: '移到回收站' }).click();
+  await page.waitForSelector('#confirmDialog[open]');
+  assert.match(await page.locator('#confirmText').textContent(), /移到回收站/);
+  await page.locator('#confirmOk').click();
+  await page.waitForTimeout(800);
+
+  const trashCalls = await page.evaluate(() =>
+    window.__mockCalls.filter((call) => call.command === 'trash_files').map((call) => call.args.paths[0]),
+  );
+  assert.equal(trashCalls.length, 1);
+  assert.match(trashCalls[0], /mock\/dups\/dup-[ab]\.jpg$/);
+  assert.equal(await page.locator('#compareDialog').evaluate((node) => node.open), false, 'the group is gone after trashing');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
 }

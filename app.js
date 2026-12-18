@@ -133,6 +133,16 @@ const elements = {
   duplicatesScanButton: $('#duplicatesScanButton'),
   duplicatesCancelButton: $('#duplicatesCancelButton'),
   duplicatesRestoreButton: $('#duplicatesRestoreButton'),
+  duplicatesCompareButton: $('#duplicatesCompareButton'),
+  duplicatesHideSelectedButton: $('#duplicatesHideSelectedButton'),
+  duplicatesTrashButton: $('#duplicatesTrashButton'),
+  compareDialog: $('#compareDialog'),
+  compareVerdict: $('#compareVerdict'),
+  compareBody: $('#compareBody'),
+  confirmDialog: $('#confirmDialog'),
+  confirmText: $('#confirmText'),
+  confirmOk: $('#confirmOk'),
+  confirmCancel: $('#confirmCancel'),
   galleryForm: $('#galleryForm'),
   galleryNameInput: $('#galleryNameInput'),
   searchInput: $('#searchInput'),
@@ -2036,6 +2046,8 @@ const duplicatesState = {
   scanned: false,
   exactGroups: [],
   similarGroups: [],
+  selected: new Set(),
+  compare: null,
 };
 
 /** cacheKey -> { quick?, full?, dhash?, width?, height?, flat? } */
@@ -2185,15 +2197,197 @@ async function computePerceptualHashes(images, onProgress) {
   });
 }
 
-function toggleHidden(image) {
-  if (state.hidden.has(image.key)) state.hidden.delete(image.key);
-  else state.hidden.add(image.key);
+/**
+ * Images from every gallery: duplicate detection is library-wide, so a copy in
+ * gallery A is still found when the same picture lives in gallery B.
+ */
+async function collectLibraryImages(onProgress) {
+  let sources = [];
+  try {
+    sources = (await loadSources()).filter((source) => source.enabled !== false);
+  } catch {
+    sources = [];
+  }
+  const galleryNames = new Map(state.galleries.map((gallery) => [gallery.id, galleryName(gallery)]));
+  const collected = [];
+  const seen = new Set();
+  let processed = 0;
+
+  for (const source of sources) {
+    onProgress?.(processed, sources.length);
+    let images = imageCache.get(source.id);
+    if (!images) {
+      images = await readCachedIndex(source);
+      if (!images) {
+        try {
+          const entries = await scanDirectory(source);
+          images = buildImages(source, entries);
+          source.count = entries.length;
+          source.scannedAt = Date.now();
+          writeCachedIndex(source, entries);
+        } catch {
+          images = [];
+        }
+      }
+      imageCache.set(source.id, images);
+    }
+    directoryMap.set(source.id, source);
+    for (const image of images) {
+      if (seen.has(image.key)) continue;
+      seen.add(image.key);
+      collected.push({
+        ...image,
+        galleryId: source.galleryId,
+        galleryName: galleryNames.get(source.galleryId) || source.galleryId,
+      });
+    }
+    processed += 1;
+    onProgress?.(processed, sources.length);
+  }
+  return collected;
+}
+
+function persistHiddenState() {
   localStorage.setItem('hiddenKeys', JSON.stringify([...state.hidden]));
   const active = state.directories.filter((directory) => directory.enabled !== false);
   const next = collectImages(active);
   if (!sameImageSet(next, state.images)) setImages(next);
   renderShell();
+}
+
+/** Hides (or unhides) a list of images; returns true when something changed. */
+function setHidden(images, hidden) {
+  let changed = false;
+  for (const image of images) {
+    if (hidden && !state.hidden.has(image.key)) {
+      state.hidden.add(image.key);
+      changed = true;
+    } else if (!hidden && state.hidden.has(image.key)) {
+      state.hidden.delete(image.key);
+      changed = true;
+    }
+  }
+  if (changed) persistHiddenState();
+  return changed;
+}
+
+function toggleHidden(image) {
+  setHidden([image], !state.hidden.has(image.key));
   renderDuplicatesDialog();
+  if (elements.compareDialog.open) renderCompare();
+}
+
+/** Keeps one member of a duplicate group and hides the rest. */
+function keepOnly(image, group) {
+  setHidden(
+    group.filter((other) => other.key !== image.key),
+    true,
+  );
+  duplicatesState.selected.clear();
+  renderDuplicatesDialog();
+  if (elements.compareDialog.open) renderCompare();
+}
+
+function selectedImages() {
+  const wanted = duplicatesState.selected;
+  const found = [];
+  for (const group of [...duplicatesState.exactGroups, ...duplicatesState.similarGroups]) {
+    for (const image of group) if (wanted.has(image.key)) found.push(image);
+  }
+  return found;
+}
+
+/** Drops removed images from the duplicate groups and the compare view. */
+function pruneDuplicates(removedKeys) {
+  const prune = (groups) =>
+    groups.map((group) => group.filter((image) => !removedKeys.has(image.key))).filter((group) => group.length > 1);
+  duplicatesState.exactGroups = prune(duplicatesState.exactGroups);
+  duplicatesState.similarGroups = prune(duplicatesState.similarGroups);
+  for (const key of removedKeys) duplicatesState.selected.delete(key);
+  if (duplicatesState.compare) {
+    const group = duplicatesState.compare.group.filter((image) => !removedKeys.has(image.key));
+    if (group.length > 1) {
+      duplicatesState.compare = { group, primaryKey: group[0].key };
+    } else {
+      duplicatesState.compare = null;
+      if (elements.compareDialog.open) elements.compareDialog.close();
+    }
+  }
+}
+
+/** Re-scans the given folders after files were removed from disk. */
+async function refreshSources(directoryIds) {
+  for (const id of directoryIds) {
+    const source = directoryMap.get(id) || state.directories.find((directory) => directory.id === id);
+    if (!source) continue;
+    imageCache.delete(id);
+    try {
+      const entries = await scanDirectory(source);
+      imageCache.set(id, buildImages(source, entries));
+      source.count = entries.length;
+      source.scannedAt = Date.now();
+      writeCachedIndex(source, entries);
+    } catch {
+      imageCache.set(id, []);
+    }
+  }
+  const active = state.directories.filter((directory) => directory.enabled !== false);
+  const next = collectImages(active);
+  if (!sameImageSet(next, state.images)) setImages(next);
+  renderShell();
+  renderDirectories();
+}
+
+async function trashImages(images) {
+  const targets = images.filter((image) => image.absolutePath);
+  if (!targets.length) return;
+  const confirmed = await confirmAction(t('confirmTrash')(targets.length));
+  if (!confirmed) return;
+
+  const results = await native.trashFiles(targets.map((image) => image.absolutePath)).catch(() => null);
+  const succeeded = [];
+  let failed = 0;
+  if (!results) {
+    failed = targets.length;
+  } else {
+    targets.forEach((image, index) => {
+      if (results[index]) failed += 1;
+      else succeeded.push(image);
+    });
+  }
+
+  if (succeeded.length) {
+    const removedKeys = new Set(succeeded.map((image) => image.key));
+    for (const image of succeeded) state.hidden.delete(image.key);
+    persistHiddenState();
+    pruneDuplicates(removedKeys);
+    await refreshSources([...new Set(succeeded.map((image) => image.directoryId))]);
+    toast(t('duplicatesTrashed')(succeeded.length));
+  }
+  if (failed) toast(t('duplicatesTrashFailed')(failed));
+  renderDuplicatesDialog();
+  if (elements.compareDialog.open) renderCompare();
+}
+
+/** Small confirmation dialog; resolves true when the user accepts. */
+function confirmAction(message) {
+  return new Promise((resolve) => {
+    elements.confirmText.textContent = message;
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      elements.confirmOk.onclick = null;
+      elements.confirmCancel.onclick = null;
+      elements.confirmDialog.onclose = null;
+      if (elements.confirmDialog.open) elements.confirmDialog.close();
+      resolve(value);
+    };
+    elements.confirmOk.onclick = () => finish(true);
+    elements.confirmCancel.onclick = () => finish(false);
+    elements.confirmDialog.onclose = () => finish(false);
+    elements.confirmDialog.showModal();
+  });
 }
 
 function restoreHidden() {
@@ -2217,7 +2411,11 @@ async function scanDuplicates() {
   setDuplicatesStatus(t('duplicatesScanning'));
 
   try {
-    const images = state.images.filter((image) => !state.hidden.has(image.key));
+    duplicatesState.selected.clear();
+    const library = await collectLibraryImages((done, total) => {
+      setDuplicatesStatus(t('duplicatesPreparing')(done, total));
+    });
+    const images = library.filter((image) => !state.hidden.has(image.key));
 
     // --- byte-identical: only files sharing a size can be identical --------
     const candidates = sizeCollisions(images);
@@ -2314,22 +2512,58 @@ async function scanDuplicates() {
   }
 }
 
-function createDuplicateRow(image) {
+/** Thumbnail for a duplicate row: memory -> cached 320 -> generate on demand. */
+async function rowThumbnailUrl(image) {
+  if (image.kind === 'video') return null;
+  if (image.thumb && objectUrls.has(image.thumb.key)) return objectUrlFor(image.thumb.key);
+  const cachedKey = thumbKeyFor(image.cacheKey, 320);
+  const cached = await getThumbnail(cachedKey).catch(() => null);
+  if (cached?.blob) return rememberObjectUrl(cachedKey, URL.createObjectURL(cached.blob));
+  let poster = null;
+  if (image.absolutePath) poster = await native.thumbnail(image.absolutePath, 320).catch(() => null);
+  else {
+    const file = await fileFor(image).catch(() => null);
+    if (file) poster = await makeThumbnail(file, 320).catch(() => null);
+  }
+  if (!poster) return null;
+  putThumbnail(cachedKey, poster, 320);
+  return rememberObjectUrl(cachedKey, URL.createObjectURL(poster.blob));
+}
+
+function createDuplicateRow(image, group) {
   const hidden = state.hidden.has(image.key);
   const row = document.createElement('div');
   row.className = `duplicate-row${hidden ? ' is-hidden' : ''}`;
 
-  const thumb = document.createElement('div');
+  const check = document.createElement('input');
+  check.type = 'checkbox';
+  check.className = 'duplicate-check';
+  check.checked = duplicatesState.selected.has(image.key);
+  check.setAttribute('aria-label', image.name);
+  check.onchange = () => {
+    if (check.checked) duplicatesState.selected.add(image.key);
+    else duplicatesState.selected.delete(image.key);
+    renderDuplicatesActions();
+  };
+
+  const thumb = document.createElement('button');
+  thumb.type = 'button';
   thumb.className = 'duplicate-thumb';
-  const thumbUrl = image.thumb && objectUrls.has(image.thumb.key) ? objectUrlFor(image.thumb.key) : null;
-  if (thumbUrl && image.kind !== 'video') {
-    const img = document.createElement('img');
-    img.src = thumbUrl;
-    img.alt = '';
-    thumb.appendChild(img);
-  } else {
-    thumb.textContent = image.kind === 'video' ? '\u25B6' : '\u25A1';
-  }
+  thumb.title = t('duplicatesCompare');
+  thumb.onclick = () => openCompare(group, image.key);
+  const glyph = document.createElement('span');
+  glyph.textContent = image.kind === 'video' ? '\u25B6' : '\u25A1';
+  const img = document.createElement('img');
+  img.alt = '';
+  img.addEventListener('load', () => {
+    glyph.hidden = true;
+  });
+  thumb.append(img, glyph);
+  rowThumbnailUrl(image)
+    .then((url) => {
+      if (url && img.isConnected) img.src = url;
+    })
+    .catch(() => {});
 
   const info = document.createElement('div');
   info.className = 'duplicate-info';
@@ -2338,7 +2572,8 @@ function createDuplicateRow(image) {
   name.textContent = image.name;
   const detail = document.createElement('div');
   detail.className = 'duplicate-detail';
-  detail.textContent = `${image.path} · ${formatBytes(image.size || 0)}`;
+  const galleryLabel = image.galleryName ? `${image.galleryName} · ` : '';
+  detail.textContent = `${galleryLabel}${image.path} · ${formatBytes(image.size || 0)}`;
   info.append(name, detail);
 
   const toggle = document.createElement('button');
@@ -2347,8 +2582,22 @@ function createDuplicateRow(image) {
   toggle.textContent = hidden ? t('duplicatesUnhide') : t('duplicatesHide');
   toggle.onclick = () => toggleHidden(image);
 
-  row.append(thumb, info, toggle);
+  row.append(check, thumb, info, toggle);
   return row;
+}
+
+/** Updates the footer buttons without rebuilding the list (keeps scroll). */
+function renderDuplicatesActions() {
+  if (!elements.duplicatesList) return;
+  const selected = selectedImages();
+  elements.duplicatesCompareButton.hidden = duplicatesState.running || selected.length < 2;
+  elements.duplicatesCompareButton.disabled = selected.length < 2;
+  elements.duplicatesCompareButton.textContent = t('duplicatesCompareSelected')(selected.length);
+  elements.duplicatesHideSelectedButton.hidden = duplicatesState.running || selected.length === 0;
+  elements.duplicatesHideSelectedButton.textContent = t('duplicatesHideSelected')(selected.length);
+  const trashable = selected.filter((image) => image.absolutePath);
+  elements.duplicatesTrashButton.hidden = duplicatesState.running || trashable.length === 0;
+  elements.duplicatesTrashButton.textContent = t('duplicatesTrashSelected')(trashable.length);
 }
 
 function renderDuplicatesDialog() {
@@ -2359,15 +2608,29 @@ function renderDuplicatesDialog() {
   elements.duplicatesRestoreButton.hidden = state.hidden.size === 0;
   elements.duplicatesRestoreButton.textContent = t('duplicatesRestore')(state.hidden.size);
 
-  if (duplicatesState.running) return;
+  if (duplicatesState.running) {
+    for (const button of [
+      elements.duplicatesCompareButton,
+      elements.duplicatesHideSelectedButton,
+      elements.duplicatesTrashButton,
+    ]) {
+      button.hidden = true;
+    }
+    return;
+  }
 
   elements.duplicatesList.replaceChildren();
   if (!duplicatesState.scanned) {
     if (!duplicatesState.status) setDuplicatesStatus(t('duplicatesHint'));
+    renderDuplicatesActions();
     return;
   }
 
   const { exactGroups, similarGroups } = duplicatesState;
+  // Selection may point at images that disappeared after a rescan.
+  const known = new Set([...exactGroups, ...similarGroups].flat().map((image) => image.key));
+  for (const key of [...duplicatesState.selected]) if (!known.has(key)) duplicatesState.selected.delete(key);
+
   setDuplicatesStatus(
     exactGroups.length || similarGroups.length
       ? t('duplicatesFound')(exactGroups.length, similarGroups.length)
@@ -2379,9 +2642,16 @@ function renderDuplicatesDialog() {
     section.className = 'duplicate-group';
     const head = document.createElement('div');
     head.className = 'duplicate-group-head';
-    head.textContent = heading;
+    const label = document.createElement('span');
+    label.textContent = heading;
+    const compare = document.createElement('button');
+    compare.type = 'button';
+    compare.className = 'text-button duplicate-group-compare';
+    compare.textContent = t('duplicatesCompare');
+    compare.onclick = () => openCompare(items, items[0]?.key);
+    head.append(label, compare);
     section.appendChild(head);
-    items.forEach((image) => section.appendChild(createDuplicateRow(image)));
+    items.forEach((image) => section.appendChild(createDuplicateRow(image, items)));
     elements.duplicatesList.appendChild(section);
   };
 
@@ -2392,6 +2662,139 @@ function renderDuplicatesDialog() {
   for (const group of similarGroups) {
     appendGroup(t('similarGroup')(group.length), group);
   }
+  renderDuplicatesActions();
+}
+
+/* ---- compare dialog ------------------------------------------------------ */
+
+const compareUrls = new Set();
+
+function compareVerdict(images) {
+  const records = images.map((image) => fingerprintCache.get(image.cacheKey) || {});
+  const fulls = records.map((record) => record.full).filter(Boolean);
+  if (fulls.length === images.length && new Set(fulls).size === 1) return t('compareExact');
+  const hashes = records.map((record) => record.dhash).filter(Boolean);
+  if (hashes.length >= 2) {
+    let worst = 0;
+    for (let left = 0; left < hashes.length; left += 1) {
+      for (let right = left + 1; right < hashes.length; right += 1) {
+        worst = Math.max(worst, hammingDistanceHex(hashes[left], hashes[right]));
+      }
+    }
+    if (Number.isFinite(worst)) return t('compareSimilar')(worst);
+  }
+  return t('compareDifferent');
+}
+
+async function mediaSourceUrl(image) {
+  if (image.absolutePath) return native.fileUrl(image.absolutePath);
+  const file = await fileFor(image).catch(() => null);
+  if (!file) return null;
+  const url = URL.createObjectURL(file);
+  compareUrls.add(url);
+  return url;
+}
+
+function openCompare(group, primaryKey) {
+  duplicatesState.compare = { group, primaryKey: primaryKey || group[0]?.key || null };
+  if (!elements.compareDialog.open) elements.compareDialog.showModal();
+  renderCompare();
+}
+
+function clearCompareUrls() {
+  for (const url of compareUrls) URL.revokeObjectURL(url);
+  compareUrls.clear();
+}
+
+async function renderCompare() {
+  const body = elements.compareBody;
+  if (!body) return;
+  const compareState = duplicatesState.compare;
+  if (!compareState) {
+    body.replaceChildren();
+    return;
+  }
+  const group = compareState.group;
+  const ordered = [...group].sort((left, right) => {
+    if (left.key === compareState.primaryKey) return -1;
+    if (right.key === compareState.primaryKey) return 1;
+    return 0;
+  });
+
+  elements.compareVerdict.textContent = compareVerdict(ordered);
+  clearCompareUrls();
+  body.replaceChildren();
+
+  for (const image of ordered) {
+    const pane = document.createElement('div');
+    pane.className = `compare-pane${state.hidden.has(image.key) ? ' is-hidden' : ''}`;
+
+    const media = document.createElement('div');
+    media.className = 'compare-media';
+    const img = document.createElement('img');
+    img.alt = image.name;
+    media.appendChild(img);
+    mediaSourceUrl(image)
+      .then((url) => {
+        if (url && img.isConnected) img.src = url;
+      })
+      .catch(() => {});
+
+    const name = document.createElement('div');
+    name.className = 'compare-name';
+    name.textContent = image.name;
+
+    const record = fingerprintCache.get(image.cacheKey) || {};
+    const dimensions = record.width && record.height ? `${record.width}×${record.height} · ` : '';
+    const meta = document.createElement('div');
+    meta.className = 'compare-meta';
+    meta.textContent = `${image.galleryName ? `${image.galleryName} · ` : ''}${image.path}\n${dimensions}${formatBytes(
+      image.size || 0,
+    )}`;
+    meta.style.whiteSpace = 'pre-line';
+
+    const actions = document.createElement('div');
+    actions.className = 'compare-actions';
+
+    const keep = document.createElement('button');
+    keep.type = 'button';
+    keep.className = 'text-button';
+    keep.textContent = t('duplicatesKeepOnly');
+    keep.onclick = () => keepOnly(image, group);
+    actions.appendChild(keep);
+
+    const hide = document.createElement('button');
+    hide.type = 'button';
+    hide.className = 'text-button';
+    hide.textContent = state.hidden.has(image.key) ? t('duplicatesUnhide') : t('duplicatesHide');
+    hide.onclick = () => toggleHidden(image);
+    actions.appendChild(hide);
+
+    if (image.absolutePath && native.available()) {
+      const reveal = document.createElement('button');
+      reveal.type = 'button';
+      reveal.className = 'text-button';
+      reveal.textContent = t('duplicatesReveal');
+      reveal.onclick = () => native.revealInFolder(image.absolutePath).catch(() => {});
+      actions.appendChild(reveal);
+
+      const trash = document.createElement('button');
+      trash.type = 'button';
+      trash.className = 'text-button danger';
+      trash.textContent = t('duplicatesTrash');
+      trash.onclick = () => trashImages([image]);
+      actions.appendChild(trash);
+    }
+
+    pane.append(media, name, meta, actions);
+    body.appendChild(pane);
+  }
+}
+
+function closeCompare() {
+  duplicatesState.compare = null;
+  clearCompareUrls();
+  elements.compareBody.replaceChildren();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2440,6 +2843,22 @@ elements.duplicatesCancelButton.onclick = () => {
   setDuplicatesStatus(t('duplicatesCancelled'));
 };
 elements.duplicatesRestoreButton.onclick = () => restoreHidden();
+elements.duplicatesCompareButton.onclick = () => {
+  const selected = selectedImages();
+  if (selected.length >= 2) openCompare(selected, selected[0].key);
+};
+elements.duplicatesHideSelectedButton.onclick = () => {
+  if (!setHidden(selectedImages(), true)) return;
+  duplicatesState.selected.clear();
+  renderDuplicatesDialog();
+};
+elements.duplicatesTrashButton.onclick = async () => {
+  const targets = selectedImages().filter((image) => image.absolutePath);
+  if (!targets.length) return;
+  await trashImages(targets);
+  renderDuplicatesDialog();
+};
+elements.compareDialog.addEventListener('close', closeCompare);
 elements.refreshButton.onclick = async () => {
   state.directories.forEach((directory) => {
     directory.scannedAt = 0;

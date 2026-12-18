@@ -16,6 +16,7 @@ serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 hex = "0.4"
 notify = "8"
+trash = "5"
 image = { version = "0.25", default-features = false, features = [
   "jpeg",
   "png",

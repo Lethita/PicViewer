@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 
 import {
+  addCrossGallerySource,
   addDuplicateImages,
   addTestVideo,
   favoriteRecords,
@@ -423,4 +424,54 @@ export async function runSmoke(page, { log = console.log } = {}) {
   await page.keyboard.press('Escape');
   await page.waitForTimeout(300);
   assert.equal(await page.locator('#slideshowButton').evaluate((node) => node.classList.contains('active')), false);
+
+  // ------------------------------------------- duplicates: all galleries --
+  step('duplicates: the scan covers every gallery and compares groups');
+  await addCrossGallerySource(page, { galleryId: 'other-gallery', name: 'Other' });
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('.photo-card.is-loaded', { timeout: 30000 });
+  await page.locator('#duplicatesButton').click();
+  await page.waitForSelector('#duplicatesDialog[open]');
+  await page.locator('#duplicatesScanButton').click();
+  await page.waitForFunction(() => !document.querySelector('#duplicatesScanButton').disabled, null, {
+    timeout: 60000,
+  });
+  await page.waitForTimeout(300);
+
+  const crossGroup = page
+    .locator('.duplicate-group')
+    .filter({ has: page.locator('.duplicate-group-head', { hasText: '完全相同' }) })
+    .filter({ hasText: 'dup-a.jpg' });
+  assert.equal(await crossGroup.count(), 1);
+  assert.equal(
+    await crossGroup.locator('.duplicate-row').count(),
+    4,
+    'the same pair in two galleries forms one group of four',
+  );
+  assert.ok(
+    (await crossGroup.locator('.duplicate-row', { hasText: 'Other' }).count()) >= 2,
+    'rows show which gallery they belong to',
+  );
+
+  await crossGroup.locator('.duplicate-group-compare').click();
+  await page.waitForSelector('#compareDialog[open]');
+  await page.waitForFunction(() => document.querySelectorAll('#compareBody .compare-pane').length === 4);
+  assert.match(await page.locator('#compareVerdict').textContent(), /内容完全一致/);
+  assert.equal(await page.locator('.compare-actions .danger').count(), 0, 'the browser build cannot delete files');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+
+  step('duplicates: selecting two rows enables the compare button');
+  const crossRows = crossGroup.locator('.duplicate-row');
+  await crossRows.nth(0).locator('.duplicate-check').check();
+  await crossRows.nth(1).locator('.duplicate-check').check();
+  await page.waitForTimeout(150);
+  assert.equal(await page.locator('#duplicatesCompareButton').isVisible(), true);
+  assert.match(await page.locator('#duplicatesCompareButton').textContent(), /对比所选（2）/);
+  await page.locator('#duplicatesCompareButton').click();
+  await page.waitForSelector('#compareDialog[open]');
+  await page.waitForFunction(() => document.querySelectorAll('#compareBody .compare-pane').length === 2);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+  await page.keyboard.press('Escape');
 }

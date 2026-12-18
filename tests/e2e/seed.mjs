@@ -188,6 +188,39 @@ export function thumbnailCacheInfo(page) {
   });
 }
 
+/** Adds a second gallery whose source points at an already seeded OPFS folder. */
+export async function addCrossGallerySource(
+  page,
+  { galleryId = 'other-gallery', name = 'Other', folderName = 'travel', sourceId = 'other-dir' } = {},
+) {
+  await page.evaluate(
+    async ({ galleryId, name, folderName, sourceId }) => {
+      const root = await navigator.storage.getDirectory();
+      const folder = await root.getDirectoryHandle(folderName);
+      const db = await new Promise((resolve, reject) => {
+        const request = indexedDB.open('shiguang-db');
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(['sources', 'galleries'], 'readwrite');
+        tx.objectStore('galleries').put({ id: galleryId, name, createdAt: Date.now() });
+        tx.objectStore('sources').put({
+          id: sourceId,
+          galleryId,
+          kind: 'handle',
+          name: folderName,
+          handle: folder,
+          enabled: true,
+        });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    },
+    { galleryId, name, folderName, sourceId },
+  );
+}
+
 /** Favorites records from IndexedDB (one per gallery + image). */
 export function favoriteRecords(page) {
   return page.evaluate(async () => {
