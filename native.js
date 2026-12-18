@@ -85,6 +85,31 @@ export function dhashFiles(paths) {
   return invoke('dhash_files', { paths });
 }
 
+/** Moves files to the OS trash; one entry per path (null = moved, string = error). */
+export function trashFiles(paths) {
+  return invoke('trash_files', { paths });
+}
+
+/** Reveals a file in Finder / Explorer / the desktop file manager. */
+export function revealInFolder(path) {
+  return invoke('reveal_in_folder', { path });
+}
+
+/**
+ * Native window fullscreen (desktop). Resolves false when the window API is not
+ * available so the caller can fall back to the Fullscreen API.
+ */
+export async function setWindowFullscreen(fullscreen) {
+  const win = tauri?.window?.getCurrentWindow?.();
+  if (!win?.setFullscreen) return false;
+  try {
+    await win.setFullscreen(fullscreen);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** `asset:` URL for an original file (scoped through `allow_folder`). */
 export function fileUrl(path) {
   return tauri.core.convertFileSrc(path);

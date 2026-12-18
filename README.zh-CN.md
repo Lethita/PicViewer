@@ -32,10 +32,10 @@ Windows 用户也可以双击 `start.cmd`，它只依赖 Windows 自带的 Power
 - 按文件名搜索、按类型/目录筛选、按随机/最新修改/名称/收藏时间排序
 - 收藏按图库隔离；「只看未看过」标记与重置；幻灯片模式；`?` 快捷键帮助
 - 递归发现 JPG、PNG、GIF、WebP、BMP、AVIF、SVG 图片，以及 MP4、M4V、MOV、WebM、MKV、AVI 视频
-- 视频在灯箱中用原生控件播放（空格切换播放/暂停）；网格卡片显示首帧海报与时长。浏览器版用 canvas 截帧；桌面版在 PATH 中存在 `ffmpeg` 时用它生成海报，否则显示占位卡片
+- 视频在灯箱中用原生控件播放（空格切换播放/暂停）；网格卡片显示首帧海报与时长。浏览器版用 canvas 截帧；桌面版在 PATH 中存在 `ffmpeg` 时用它生成海报。都拿不到海报时会退回到一个内联的静音 `<video>` 元素直接显示首帧，只有编码不受支持时才显示占位卡片
 - 随机瀑布流与滚动分批加载
 - 大图预览、缩放（可拖拽平移）、全屏及键盘切换
-- 查找重复：按内容哈希（大小 + 首尾 SHA-256，再全文件 SHA-256）找完全相同的副本，按感知哈希（64 位 dHash）找视觉相似；可一键从图库隐藏，**不会删除文件**
+- 查找重复（**跨所有图库**）：按内容哈希（大小 + 首尾 SHA-256，再全文件 SHA-256）找完全相同的副本，按感知哈希（64 位 dHash）找视觉相似；支持并排对比，可隐藏、只保留一张、移到系统回收站（桌面端）或在文件管理器中显示
 - 使用 IndexedDB 记住目录授权句柄和缩略图；目录索引分片缓存，二次启动几乎立刻出图而不必全量重扫
 - 缩略图在后台线程生成（桌面端为 Rust，浏览器端为 Web Worker），按实际列宽分档，并按字节预算自动淘汰
 - 支持中英文界面
@@ -74,7 +74,13 @@ cd src-tauri && cargo test && cargo clippy --all-targets -- -D warnings
 
 ```
 index.html, styles.css     界面与主题
-app.js                     图库、扫描、缩略图、灯箱
+app.js                     入口：语言、全局快捷键、启动
+state.js                   共享状态、DOM 引用、小工具
+db.js                      IndexedDB：图库、目录源、收藏、已看、缩略图、索引
+media.js                   文件访问、缩略图/封面生成、内容哈希
+gallery.js                 扫描、图库加载、瀑布流、工具栏
+lightbox.js                灯箱：缩放/平移、视频、幻灯片、全屏
+duplicates.js              重复检测、对比视图、文件处置
 i18n.js                    中英文词典（由单元测试校验）
 shared.js                  纯函数工具（同时被单元测试引用）
 native.js                  Tauri 桥接（原生目录、缩略图、目录监听）
@@ -87,6 +93,8 @@ tests/                     单元测试 + Playwright 端到端测试
 src-tauri/src/library.rs   原生扫描、缩略图、目录监听
 src-tauri/src/watch.rs     去抖后的文件系统事件泵
 ```
+
+模块之间是单向依赖链：`state -> db -> media -> lightbox -> gallery -> duplicates -> app`。
 
 桌面端由 Rust 负责打开目录、扫描与缩略图；浏览器端回退到 File System Access API。端到端测试同时覆盖两条链路（原生桥接用 OPFS 做契约级 mock，见 `tests/e2e/native-mock.mjs`）。
 

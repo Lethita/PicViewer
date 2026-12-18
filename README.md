@@ -32,10 +32,10 @@ If PicViewer is already running on the default port, the launcher opens the exis
 - Search by name, filter by type/folder, sort by shuffle, newest, name or date favorited
 - Per-gallery favorites, “unseen only” tracking with reset, slideshow mode, and a `?` shortcuts help
 - Recursively discover JPG, PNG, GIF, WebP, BMP, AVIF, and SVG images, plus MP4, M4V, MOV, WebM, MKV and AVI videos
-- Videos play in the lightbox with native controls (Space toggles playback); grid cards show a poster frame and duration. The browser build draws the poster with canvas; the desktop build asks `ffmpeg` when it is on PATH and otherwise shows a placeholder card
+- Videos play in the lightbox with native controls (Space toggles playback); grid cards show a poster frame and duration. The browser build draws the poster with canvas; the desktop build asks `ffmpeg` when it is on PATH. When no poster can be produced, the card falls back to an inline muted `<video>` element showing the video's own first frame, and only shows a placeholder when the codec is unsupported
 - Randomized masonry layout with incremental loading
 - Full-size preview, zoom with drag-to-pan, fullscreen mode, and keyboard navigation
-- Find duplicates: byte-identical copies (size + edge SHA-256, then full SHA-256) and visually similar pictures (64-bit dHash), with one-click hiding from the gallery — files are never deleted
+- Find duplicates across **all galleries**: byte-identical copies (size + edge SHA-256, then full SHA-256) and visually similar pictures (64-bit dHash); compare them side by side and hide, keep only one, move to the system trash (desktop) or reveal in the file manager
 - Remember folder handles and thumbnails with IndexedDB, plus a sharded folder index so the next start renders almost instantly instead of rescanning everything
 - Thumbnails are generated off-thread (Rust on desktop, a Web Worker in the browser), sized to the actual column width, and kept within a byte budget
 - Chinese and English interface
@@ -77,7 +77,13 @@ Layout:
 
 ```
 index.html, styles.css     UI shell and theme
-app.js                     gallery, scanning, thumbnails, lightbox
+app.js                     entry point: locale, global shortcuts, boot
+state.js                   shared state, DOM references, small UI helpers
+db.js                      IndexedDB: galleries, sources, favorites, seen, thumbnails, index
+media.js                   file access, thumbnail/poster generation, content hashing
+gallery.js                 scanning, gallery loading, masonry, toolbar
+lightbox.js                viewer: zoom/pan, video, slideshow, fullscreen
+duplicates.js              duplicate detection, compare view, file disposition
 i18n.js                    zh/en dictionary (checked by unit tests)
 shared.js                  pure helpers (also used by the tests)
 native.js                  Tauri bridge (native folders, thumbnails, watching)
@@ -90,6 +96,8 @@ tests/                     unit tests + Playwright end-to-end suite
 src-tauri/src/library.rs   native scanning, thumbnails, folder watching
 src-tauri/src/watch.rs     debounced filesystem event pump
 ```
+
+Module dependencies are a one-way chain: `state -> db -> media -> lightbox -> gallery -> duplicates -> app`.
 
 Desktop builds let Rust open folders, scan them and render thumbnails; the browser build falls back to the File System Access API. The end-to-end suite exercises both paths (the native bridge is mocked over OPFS, see `tests/e2e/native-mock.mjs`).
 

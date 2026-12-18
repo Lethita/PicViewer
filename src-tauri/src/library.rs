@@ -230,6 +230,58 @@ fn render_thumbnail(path: &Path, width: u32) -> Result<(Vec<u8>, u32, u32), Stri
     Ok((jpeg, natural_width, natural_height))
 }
 
+/// Moves files to the OS trash / recycle bin. One entry per input: `None` on
+/// success, `Some(error)` when that file could not be moved.
+#[tauri::command(async)]
+pub fn trash_files(paths: Vec<String>) -> Vec<Option<String>> {
+    paths
+        .iter()
+        .map(|path| trash::delete(Path::new(path)).err().map(|error| error.to_string()))
+        .collect()
+}
+
+/// Reveals a file in the system file manager.
+#[tauri::command]
+pub fn reveal_in_folder(path: String) -> Result<(), String> {
+    let path = Path::new(&path);
+    if !path.exists() {
+        return Err(format!("{} does not exist", path.display()));
+    }
+    reveal_impl(path)
+}
+
+#[cfg(target_os = "macos")]
+fn reveal_impl(path: &Path) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .status()
+        .map_err(|error| error.to_string())
+        .and_then(|status| if status.success() { Ok(()) } else { Err("open -R failed".to_string()) })
+}
+
+#[cfg(target_os = "windows")]
+fn reveal_impl(path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // explorer expects the raw `/select,"path"` argument, so bypass quoting.
+    std::process::Command::new("explorer")
+        .creation_flags(0x0800_0000)
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .status()
+        .map_err(|error| error.to_string())
+        .and_then(|status| if status.success() { Ok(()) } else { Err("explorer failed".to_string()) })
+}
+
+#[cfg(target_os = "linux")]
+fn reveal_impl(path: &Path) -> Result<(), String> {
+    let folder = path.parent().ok_or_else(|| "no parent folder".to_string())?;
+    std::process::Command::new("xdg-open")
+        .arg(folder)
+        .status()
+        .map_err(|error| error.to_string())
+        .and_then(|status| if status.success() { Ok(()) } else { Err("xdg-open failed".to_string()) })
+}
+
 /* -------------------------------------------------------------------------- */
 /* duplicate detection                                                        */
 /* -------------------------------------------------------------------------- */
@@ -360,17 +412,23 @@ fn ffmpeg_poster(path: &Path, width: u32) -> Result<Vec<u8>, String> {
     // back to the very first frame for very short videos.
     for seek in ["0.5", "0"] {
         let mut command = std::process::Command::new("ffmpeg");
-        command.args(["-v", "error", "-ss", seek, "-i"]).arg(path).args([
-            "-frames:v",
-            "1",
-            "-vf",
-            &format!("scale={width}:-2"),
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "-",
-        ]);
+        // `-an -sn` drops audio/subtitles; the explicit pixel format matters for
+        // 10-bit / HDR sources where the mjpeg encoder would otherwise reject the
+        // frame (a common reason a few videos had no poster).
+        command
+            .args(["-v", "error", "-an", "-sn", "-ss", seek, "-i"])
+            .arg(path)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                &format!("scale={width}:-2,format=yuvj420p"),
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-",
+            ]);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -447,7 +505,10 @@ pub fn unwatch_folder(state: State<'_, LibraryState>, path: String) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::{dhash_files, ffmpeg_poster, full_hash, media_kind, quick_hash, render_thumbnail};
+    use super::{
+        dhash_files, ffmpeg_poster, full_hash, media_kind, quick_hash, render_thumbnail, reveal_in_folder,
+        trash_files,
+    };
     use image::{Rgb, RgbImage};
     use std::path::{Path, PathBuf};
 
@@ -556,6 +617,19 @@ mod tests {
         for path in [&rising, &falling, &flat] {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn trash_files_reports_failures_per_path() {
+        let results = trash_files(vec!["/nonexistent/picviewer-file.jpg".to_string()]);
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_some(), "a missing file must report an error");
+        assert!(trash_files(vec![]).is_empty());
+    }
+
+    #[test]
+    fn reveal_in_folder_rejects_missing_files() {
+        assert!(reveal_in_folder("/nonexistent/picviewer-file.jpg".to_string()).is_err());
     }
 
     #[test]

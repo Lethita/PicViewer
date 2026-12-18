@@ -108,9 +108,26 @@
       <p id="duplicatesStatus" class="duplicates-status"></p>
       <div id="duplicatesList" class="duplicates-list"></div>
       <div class="dialog-actions">
+        <button id="duplicatesCompareButton" class="primary-button" type="button" hidden>对比所选</button>
+        <button id="duplicatesHideSelectedButton" class="text-button" type="button" hidden></button>
+        <button id="duplicatesTrashButton" class="text-button danger" type="button" hidden></button>
         <button id="duplicatesScanButton" class="primary-button" type="button" data-i18n="duplicatesScan">开始扫描</button>
         <button id="duplicatesCancelButton" class="text-button" type="button" data-i18n="duplicatesCancel" hidden>取消</button>
         <button id="duplicatesRestoreButton" class="text-button" type="button" hidden></button>
+      </div>
+    </dialog>
+
+    <dialog id="compareDialog" class="dialog dialog-wide">
+      <div class="dialog-head"><div><p class="eyebrow" data-i18n="duplicates">重复图片</p><h2 data-i18n="compareTitle">对比</h2></div><button class="close-button" type="button" data-close="compareDialog" data-i18n-aria="close" aria-label="关闭">×</button></div>
+      <p id="compareVerdict" class="duplicates-status"></p>
+      <div id="compareBody" class="compare-body"></div>
+    </dialog>
+
+    <dialog id="confirmDialog" class="dialog dialog-compact">
+      <p id="confirmText" class="confirm-text"></p>
+      <div class="dialog-actions">
+        <button id="confirmCancel" class="text-button" type="button" data-i18n="duplicatesCancel">取消</button>
+        <button id="confirmOk" class="primary-button" type="button" data-i18n="confirmOk">确定</button>
       </div>
     </dialog>
 

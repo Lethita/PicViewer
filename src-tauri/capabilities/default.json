@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Permissions for the PicViewer main window: core APIs, events and the native folder picker.",
   "windows": ["main"],
-  "permissions": ["core:default", "core:event:default", "dialog:allow-open"]
+  "permissions": ["core:default", "core:event:default", "core:window:allow-set-fullscreen", "dialog:allow-open"]
 }
