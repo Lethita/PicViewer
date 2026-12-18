@@ -107,6 +107,19 @@ export async function runSmoke(page, { log = console.log } = {}) {
   assert.equal(favorites[0].galleryId, 'default', 'favorites are scoped to the active gallery');
   assert.ok(favorites[0].addedAt > 0);
 
+  step('lightbox: fullscreen toggles the document root');
+  await page.locator('#fullscreenImage').click();
+  // `fullscreenchange` arrives a task after the request resolves.
+  await page.waitForFunction(
+    () =>
+      document.fullscreenElement === document.documentElement &&
+      document.querySelector('#fullscreenImage').classList.contains('active'),
+    null,
+    { timeout: 5000 },
+  );
+  await page.locator('#fullscreenImage').click();
+  await page.waitForFunction(() => !document.fullscreenElement, null, { timeout: 5000 });
+
   step('lightbox: closing restores focus and releases the original-size URL');
   await page.keyboard.press('Escape');
   await page.waitForTimeout(250);

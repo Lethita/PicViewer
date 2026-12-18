@@ -100,6 +100,7 @@ export const messages = {
     shortcutSlideshow: '幻灯片开关',
     shortcutClose: '关闭灯箱 / 弹窗',
     noMatches: '没有匹配当前筛选的图片',
+    fullscreenFailed: '当前环境不支持全屏',
   },
   en: {
     title: 'PicViewer · Local Image Browser',
@@ -199,6 +200,7 @@ export const messages = {
     shortcutSlideshow: 'Toggle slideshow',
     shortcutClose: 'Close the lightbox / dialog',
     noMatches: 'No images match the current filters',
+    fullscreenFailed: 'Fullscreen is not available here',
   },
 };
 

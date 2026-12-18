@@ -1914,6 +1914,7 @@ function stopLightboxVideo() {
 
 function closeLightbox() {
   lightboxToken += 1;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   clearSlideshowTimer();
   state.slideshow = false;
   updateSlideshowButton();
@@ -2567,10 +2568,30 @@ elements.favoriteImage.onclick = () => toggleFavorite();
 
 elements.zoomIn.onclick = () => zoomBy(0.25);
 elements.zoomOut.onclick = () => zoomBy(-0.25);
-elements.fullscreenImage.onclick = () => {
-  if (document.fullscreenElement) document.exitFullscreen();
-  else elements.lightbox.requestFullscreen().catch(() => {});
-};
+function toggleFullscreen() {
+  if (document.fullscreenElement) {
+    document.exitFullscreen().catch(() => {});
+    return;
+  }
+  // A <dialog> cannot be fullscreened (the spec rejects it with
+  // "Dialog elements are invalid"), so the document root goes fullscreen and
+  // the modal lightbox in the top layer keeps covering the whole screen.
+  const target = document.documentElement;
+  const request = target.requestFullscreen || target.webkitRequestFullscreen;
+  if (!request) {
+    toast(t('fullscreenFailed'));
+    return;
+  }
+  const result = request.call(target);
+  if (result && typeof result.catch === 'function') result.catch(() => toast(t('fullscreenFailed')));
+}
+
+elements.fullscreenImage.onclick = () => toggleFullscreen();
+
+document.addEventListener('fullscreenchange', () => {
+  elements.fullscreenImage.classList.toggle('active', Boolean(document.fullscreenElement));
+  elements.fullscreenImage.setAttribute('aria-pressed', String(Boolean(document.fullscreenElement)));
+});
 elements.previousImage.onclick = () => moveLightbox(-1);
 elements.nextImage.onclick = () => moveLightbox(1);
 
