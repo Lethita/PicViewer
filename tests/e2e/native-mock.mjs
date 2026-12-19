@@ -639,13 +639,16 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   assert.equal(await page.locator('#compareNav').isVisible(), true);
   assert.equal(await page.locator('.compare-pane.is-keeper').count(), 1);
   const firstPane = page.locator('.compare-pane').first();
-  const firstPaneName = (await firstPane.locator('.compare-name').textContent()) || '';
-  assert.ok((await page.locator('#compareKeeperHint').textContent())?.includes(firstPaneName));
   const secondPane = page.locator('.compare-pane').nth(1);
-  const secondPaneName = (await secondPane.locator('.compare-name').textContent()) || '';
+  assert.ok((await page.locator('#compareKeeperHint').textContent())?.includes('1 / 2'));
   await secondPane.locator('.compare-picker').check();
+  assert.equal(await page.locator('.compare-pane.is-keeper').count(), 2);
   assert.equal(await secondPane.evaluate((node) => node.classList.contains('is-keeper')), true);
-  assert.ok((await page.locator('#compareKeeperHint').textContent())?.includes(secondPaneName));
+  assert.ok((await page.locator('#compareKeeperHint').textContent())?.includes('2 / 2'));
+  await firstPane.locator('.compare-picker').uncheck();
+  assert.equal(await page.locator('.compare-pane.is-keeper').count(), 1);
+  assert.ok((await page.locator('#compareKeeperHint').textContent())?.includes('1 / 2'));
+  assert.match(await page.locator('#compareKeepNext').textContent(), /隐藏其余（1）/);
   await page.locator('#compareKeepNext').click();
   await page.waitForTimeout(500);
   await page.evaluate(() => {

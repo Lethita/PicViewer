@@ -2326,3 +2326,190 @@ body.dragging .drop-zone {
     height: clamp(220px, 42vh, 520px);
   }
 }
+
+/* ------------------------------------------------------------- motion -- */
+
+@keyframes dialog-pop {
+  from { opacity: 0; transform: translateY(12px) scale(.985); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes backdrop-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes group-rise {
+  from { opacity: 0; transform: translateY(9px); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes pane-rise {
+  from { opacity: 0; transform: translateY(10px) scale(.988); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes scan-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes scan-pulse {
+  0%, 100% { transform: scale(.82); opacity: .55; }
+  50% { transform: scale(1.08); opacity: 1; }
+}
+
+@keyframes scan-shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: 0 0; }
+}
+
+@keyframes scan-card {
+  0%, 100% { opacity: .55; }
+  50% { opacity: 1; }
+}
+
+.dialog-duplicates[open],
+.dialog-compare[open] {
+  animation: dialog-pop .24s cubic-bezier(.2,.7,.25,1) both;
+}
+
+.dialog-duplicates[open]::backdrop,
+.dialog-compare[open]::backdrop {
+  animation: backdrop-fade .24s ease both;
+}
+
+.duplicate-group {
+  animation: group-rise .28s cubic-bezier(.2,.7,.25,1) both;
+  animation-delay: var(--enter-delay, 0ms);
+}
+
+.compare-pane {
+  animation: pane-rise .28s cubic-bezier(.2,.7,.25,1) both;
+}
+
+.compare-pane:nth-child(2) { animation-delay: 60ms; }
+.compare-pane:nth-child(3) { animation-delay: 120ms; }
+.compare-pane:nth-child(4) { animation-delay: 180ms; }
+
+.duplicates-level-chip {
+  transition: background .18s, color .18s, border-color .18s, box-shadow .18s;
+}
+
+.duplicate-row {
+  transition: background .15s, border-color .15s, transform .15s;
+}
+
+.duplicate-row:hover {
+  transform: translateY(-1px);
+}
+
+.duplicates-action,
+.duplicate-group-compare,
+.compare-pick,
+.compare-reveal {
+  transition: transform .15s, background .15s, color .15s, border-color .15s, box-shadow .15s;
+}
+
+.duplicates-action:active:not(:disabled),
+.duplicate-group-compare:active,
+.compare-pick:active,
+.compare-reveal:active {
+  transform: scale(.96);
+}
+
+.primary-button:active:not(:disabled) {
+  transform: scale(.97);
+}
+
+.duplicates-scanning {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  min-height: 100%;
+  padding: 28px 0 40px;
+}
+
+.scan-orb {
+  position: relative;
+  width: 76px;
+  height: 76px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: radial-gradient(circle, #1c1d25 56%, transparent 58%);
+}
+
+.scan-orb::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 2px solid #2a2b38;
+  border-top-color: #8b8cf8;
+  border-right-color: #8b8cf8;
+  animation: scan-spin 1.15s linear infinite;
+}
+
+.scan-orb span {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 35%, #c9caff, #8b8cf8 60%, #5b5cd0);
+  box-shadow: 0 0 22px #8b8cf866;
+  animation: scan-pulse 1.6s ease-in-out infinite;
+}
+
+.scan-caption {
+  margin: 0;
+  color: #a7a8b7;
+  font-size: 13px;
+  letter-spacing: .02em;
+}
+
+.scan-skeleton {
+  width: min(720px, 82%);
+  display: grid;
+  gap: 10px;
+}
+
+.scan-skeleton-row {
+  display: grid;
+  grid-template-columns: 64px 1fr;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 14px;
+  border: 1px solid #242530;
+  border-radius: 14px;
+  background: #1c1d24;
+  animation: scan-card 1.8s ease-in-out infinite;
+  animation-delay: calc(var(--s) * .18s);
+}
+
+.scan-skeleton-thumb {
+  width: 64px;
+  height: 64px;
+  border-radius: 10px;
+  background: linear-gradient(90deg, #252631 25%, #323344 37%, #252631 63%);
+  background-size: 400% 100%;
+  animation: scan-shimmer 1.5s ease infinite;
+}
+
+.scan-skeleton-lines {
+  display: grid;
+  gap: 10px;
+}
+
+.scan-skeleton-lines i {
+  display: block;
+  height: 12px;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #252631 25%, #323344 37%, #252631 63%);
+  background-size: 400% 100%;
+  animation: scan-shimmer 1.5s ease infinite;
+}
+
+.scan-skeleton-lines i:last-child {
+  width: 58%;
+}

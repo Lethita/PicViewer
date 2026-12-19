@@ -482,9 +482,14 @@ export function pruneDuplicates(removedKeys) {
   duplicatesState.similarGroups = prune(duplicatesState.similarGroups);
   for (const key of removedKeys) duplicatesState.selected.delete(key);
   if (duplicatesState.compare) {
-    const group = duplicatesState.compare.group.filter((image) => !removedKeys.has(image.key));
+    const previous = duplicatesState.compare;
+    const group = previous.group.filter((image) => !removedKeys.has(image.key));
     if (group.length > 1) {
-      duplicatesState.compare = { group, primaryKey: group[0].key };
+      const keepKeys = new Set(
+        [...(previous.keepKeys || [])].filter((key) => group.some((image) => image.key === key)),
+      );
+      if (!keepKeys.size) keepKeys.add(suggestedKeepKey(group) || group[0].key);
+      duplicatesState.compare = { group, keepKeys };
     } else {
       duplicatesState.compare = null;
       if (elements.compareDialog.open) elements.compareDialog.close();
@@ -1019,6 +1024,34 @@ async function keepOnePerFilteredGroupAndTrash() {
   if (elements.compareDialog.open) renderCompare();
 }
 
+function renderScanningPlaceholder() {
+  const wrapper = document.createElement('div');
+  wrapper.className = 'duplicates-scanning';
+  wrapper.setAttribute('aria-hidden', 'true');
+  const orb = document.createElement('div');
+  orb.className = 'scan-orb';
+  orb.appendChild(document.createElement('span'));
+  const caption = document.createElement('p');
+  caption.className = 'scan-caption';
+  caption.textContent = t('duplicatesScanningHint');
+  const skeleton = document.createElement('div');
+  skeleton.className = 'scan-skeleton';
+  for (let index = 0; index < 4; index += 1) {
+    const row = document.createElement('div');
+    row.className = 'scan-skeleton-row';
+    row.style.setProperty('--s', String(index));
+    const thumb = document.createElement('span');
+    thumb.className = 'scan-skeleton-thumb';
+    const lines = document.createElement('span');
+    lines.className = 'scan-skeleton-lines';
+    lines.append(document.createElement('i'), document.createElement('i'));
+    row.append(thumb, lines);
+    skeleton.appendChild(row);
+  }
+  wrapper.append(orb, caption, skeleton);
+  elements.duplicatesList.appendChild(wrapper);
+}
+
 export function renderDuplicatesDialog() {
   if (!elements.duplicatesList) return;
   elements.duplicatesScanButton.disabled = duplicatesState.running;
@@ -1046,6 +1079,7 @@ export function renderDuplicatesDialog() {
     duplicatesFilteredGroups = [];
     if (elements.duplicatesLevels) elements.duplicatesLevels.replaceChildren();
     elements.duplicatesList.replaceChildren();
+    renderScanningPlaceholder();
     renderDuplicatesBatchControls();
     return;
   }
@@ -1109,10 +1143,13 @@ export function renderDuplicatesDialog() {
     }
   }
 
+  let appendSequence = 0;
   const appendGroup = (heading, items, level) => {
     const section = document.createElement('div');
     section.className = 'duplicate-group';
     section.dataset.level = level || 'exact';
+    section.style.setProperty('--enter-delay', `${Math.min(appendSequence, 12) * 18}ms`);
+    appendSequence += 1;
     const head = document.createElement('div');
     head.className = 'duplicate-group-head';
     const title = document.createElement('span');
@@ -1458,10 +1495,13 @@ function loadCompareThumbnail(img, image) {
 
 export function openCompare(group, primaryKey) {
   compareGroupIndex = duplicatesFilteredGroups.indexOf(group);
-  duplicatesState.compare = {
-    group,
-    primaryKey: primaryKey || suggestedKeepKey(group) || group[0]?.key || null,
-  };
+  const keepKeys = new Set();
+  const preferred =
+    primaryKey && group.some((image) => image.key === primaryKey)
+      ? primaryKey
+      : suggestedKeepKey(group) || group[0]?.key || null;
+  if (preferred) keepKeys.add(preferred);
+  duplicatesState.compare = { group, keepKeys };
   compareViewKey = compareKeyFor(group);
   resetCompareView();
   if (!elements.compareDialog.open) elements.compareDialog.showModal();
@@ -1482,9 +1522,7 @@ export async function renderCompare() {
     return;
   }
   const group = compareState.group;
-  if (!group.some((image) => image.key === compareState.primaryKey)) {
-    compareState.primaryKey = suggestedKeepKey(group) || group[0]?.key || null;
-  }
+  const keepKeys = compareState.keepKeys || (compareState.keepKeys = new Set());
 
   // A pruned/replaced group invalidates the previous zoom, pan and drag.
   const viewKey = compareKeyFor(group);
@@ -1500,12 +1538,12 @@ export async function renderCompare() {
   body.replaceChildren();
 
   const suggestedKey = suggestedKeepKey(group);
-  const keeperKey = compareState.primaryKey;
 
   for (const image of group) {
     const isHidden = state.hidden.has(image.key);
+    const isKept = keepKeys.has(image.key);
     const pane = document.createElement('div');
-    pane.className = `compare-pane${isHidden ? ' is-hidden' : ''}${image.key === keeperKey ? ' is-keeper' : ''}`;
+    pane.className = `compare-pane${isHidden ? ' is-hidden' : ''}${isKept ? ' is-keeper' : ''}`;
     pane.dataset.imageKey = image.key;
 
     const media = document.createElement('div');
@@ -1543,18 +1581,17 @@ export async function renderCompare() {
     }
     const pick = document.createElement('label');
     pick.className = 'compare-pick';
-    const radio = document.createElement('input');
-    radio.type = 'radio';
-    radio.name = 'compareKeeper';
-    radio.className = 'compare-picker';
-    radio.checked = image.key === keeperKey;
-    radio.setAttribute('aria-label', t('comparePickKeeper'));
-    radio.addEventListener('change', () => {
-      if (radio.checked) selectCompareKeeper(image.key);
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.className = 'compare-picker';
+    box.checked = isKept;
+    box.setAttribute('aria-label', t('comparePickKeeper'));
+    box.addEventListener('change', () => {
+      setCompareKeep(image.key, box.checked);
     });
     const pickText = document.createElement('span');
     pickText.textContent = t('comparePickKeeper');
-    pick.append(radio, pickText);
+    pick.append(box, pickText);
     heading.appendChild(pick);
     if (image.absolutePath && native.available()) {
       const reveal = document.createElement('button');
@@ -1585,20 +1622,28 @@ export async function renderCompare() {
   updateCompareReviewControls();
 }
 
-function compareKeeperImage(compareState = duplicatesState.compare) {
-  if (!compareState) return null;
-  return compareState.group.find((image) => image.key === compareState.primaryKey) || compareState.group[0] || null;
+function compareKeepImages(compareState = duplicatesState.compare) {
+  if (!compareState || !compareState.keepKeys) return [];
+  return compareState.group.filter((image) => compareState.keepKeys.has(image.key));
 }
 
-function selectCompareKeeper(imageKey) {
+function compareOtherImages(compareState = duplicatesState.compare) {
+  if (!compareState) return [];
+  const keepKeys = compareState.keepKeys;
+  return compareState.group.filter((image) => !keepKeys || !keepKeys.has(image.key));
+}
+
+function setCompareKeep(imageKey, keep) {
   const compareState = duplicatesState.compare;
   if (!compareState) return;
-  compareState.primaryKey = imageKey;
+  if (!compareState.keepKeys) compareState.keepKeys = new Set();
+  if (keep) compareState.keepKeys.add(imageKey);
+  else compareState.keepKeys.delete(imageKey);
   for (const pane of elements.compareBody.querySelectorAll('.compare-pane')) {
-    const selected = pane.dataset.imageKey === imageKey;
+    const selected = compareState.keepKeys.has(pane.dataset.imageKey);
     pane.classList.toggle('is-keeper', selected);
-    const radio = pane.querySelector('.compare-picker');
-    if (radio) radio.checked = selected;
+    const box = pane.querySelector('.compare-picker');
+    if (box) box.checked = selected;
   }
   updateCompareReviewControls();
 }
@@ -1606,9 +1651,14 @@ function selectCompareKeeper(imageKey) {
 function updateCompareReviewControls() {
   const compareState = duplicatesState.compare;
   if (!compareState) return;
-  const keeper = compareKeeperImage(compareState);
+  const keepers = compareKeepImages(compareState);
+  const others = compareOtherImages(compareState);
+  const keepCount = keepers.length;
   if (elements.compareKeeperHint) {
-    elements.compareKeeperHint.textContent = keeper ? t('compareKeepTarget')(keeper.name) : '';
+    elements.compareKeeperHint.textContent =
+      keepCount > 0
+        ? t('compareKeepSummary')(keepCount, compareState.group.length)
+        : t('comparePickAtLeastOne');
   }
   const groups = duplicatesFilteredGroups;
   if (compareGroupIndex < 0 || groups[compareGroupIndex] !== compareState.group) {
@@ -1627,12 +1677,14 @@ function updateCompareReviewControls() {
     if (elements.comparePrevGroup) elements.comparePrevGroup.disabled = compareGroupIndex <= 0;
     if (elements.compareNextGroup) elements.compareNextGroup.disabled = compareGroupIndex >= groups.length - 1;
   }
-  if (elements.compareKeepNext) elements.compareKeepNext.disabled = !keeper;
-  const trashTargets = keeper
-    ? compareState.group.filter((image) => image.key !== keeper.key && image.absolutePath)
-    : [];
+  if (elements.compareKeepNext) {
+    elements.compareKeepNext.disabled = keepCount === 0;
+    elements.compareKeepNext.textContent =
+      others.length > 0 ? t('compareHideRestNext')(others.length) : t('compareNextGroup');
+  }
+  const trashTargets = others.filter((image) => image.absolutePath);
   if (elements.compareTrashRest) {
-    const canTrash = native.available() && trashTargets.length > 0;
+    const canTrash = native.available() && keepCount > 0 && trashTargets.length > 0;
     elements.compareTrashRest.hidden = !canTrash;
     elements.compareTrashRest.disabled = !canTrash;
     elements.compareTrashRest.textContent = canTrash ? t('compareTrashRest')(trashTargets.length) : '';
@@ -1671,22 +1723,40 @@ function advanceCompareAfter(handledGroup, oldIndex, removed) {
 function keepCompareSelectionAndAdvance() {
   const compareState = duplicatesState.compare;
   if (!compareState) return;
-  const keeper = compareKeeperImage(compareState);
-  if (!keeper) return;
+  const keepers = compareKeepImages(compareState);
+  if (!keepers.length) return;
+  const keepSet = new Set(keepers.map((image) => image.key));
   const handledGroup = compareState.group;
   const oldIndex = compareGroupIndex;
-  keepOnly(keeper, handledGroup);
+  let changed = false;
+  for (const image of compareState.group) {
+    if (keepSet.has(image.key)) {
+      if (state.hidden.delete(image.key)) changed = true;
+    } else if (!state.hidden.has(image.key)) {
+      state.hidden.add(image.key);
+      changed = true;
+    }
+  }
+  duplicatesState.selected.clear();
+  if (changed) persistHiddenState();
+  renderDuplicatesDialog();
   advanceCompareAfter(handledGroup, oldIndex, false);
 }
 
 async function trashCompareRest() {
   const compareState = duplicatesState.compare;
   if (!compareState || !native.available()) return;
-  const keeper = compareKeeperImage(compareState);
-  if (!keeper) return;
+  const keepers = compareKeepImages(compareState);
+  if (!keepers.length) return;
+  const keepSet = new Set(keepers.map((image) => image.key));
   const group = compareState.group;
-  const targets = group.filter((image) => image.key !== keeper.key && image.absolutePath);
-  if (!targets.length) return;
+  const others = group.filter((image) => !keepSet.has(image.key));
+  const targets = others.filter((image) => image.absolutePath);
+  const fallbackHides = others.filter((image) => !image.absolutePath);
+  if (!targets.length) {
+    if (fallbackHides.length) keepCompareSelectionAndAdvance();
+    return;
+  }
   const confirmed = await confirmAction(t('confirmTrash')(targets.length));
   if (!confirmed) return;
   const results = await native.trashFiles(targets.map((image) => image.absolutePath)).catch(() => null);
@@ -1701,9 +1771,17 @@ async function trashCompareRest() {
     });
   }
   let changed = false;
-  if (state.hidden.delete(keeper.key)) changed = true;
+  for (const image of keepers) {
+    if (state.hidden.delete(image.key)) changed = true;
+  }
   for (const image of succeeded) {
     if (state.hidden.delete(image.key)) changed = true;
+  }
+  for (const image of fallbackHides) {
+    if (!state.hidden.has(image.key)) {
+      state.hidden.add(image.key);
+      changed = true;
+    }
   }
   duplicatesState.selected.clear();
   const removedKeys = new Set(succeeded.map((image) => image.key));
