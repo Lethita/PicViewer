@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import {
   addCrossGallerySource,
   addDuplicateImages,
+  addDuplicatePairs,
   addTestVideo,
   favoriteRecords,
   indexKeys,
@@ -565,4 +566,90 @@ export async function runSmoke(page, { log = console.log } = {}) {
     null,
     { timeout: 20000 },
   );
+
+  // ------------------------------------------------------- duplicate list --
+  step('duplicates: large result sets render in chunks and lazy-load thumbnails');
+  await addDuplicatePairs(page, { pairs: 40 });
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('.photo-card.is-loaded', { timeout: 30000 });
+  await page.locator('#duplicatesButton').click();
+  await page.waitForSelector('#duplicatesDialog[open]');
+  await page.locator('#duplicatesScanButton').click();
+  await page.waitForFunction(
+    () => {
+      const button = document.querySelector('#duplicatesScanButton');
+      const status = document.querySelector('#duplicatesStatus')?.textContent || '';
+      return button && !button.disabled && !status.includes('正在');
+    },
+    null,
+    { timeout: 60000 },
+  );
+  await page.waitForFunction(() => document.querySelectorAll('#duplicatesList .duplicate-group').length > 0);
+  assert.equal(
+    await page.locator('#duplicatesList .duplicate-group').count(),
+    30,
+    'a large result set starts with one render chunk',
+  );
+  assert.equal(await page.locator('#duplicatesList .duplicates-more').isVisible(), true);
+  await page.waitForFunction(
+    () => {
+      const list = document.querySelector('#duplicatesList');
+      const box = list.getBoundingClientRect();
+      const visible = [...list.querySelectorAll('.duplicate-row')].filter((row) => {
+        const rect = row.getBoundingClientRect();
+        return rect.bottom > box.top && rect.top < box.bottom;
+      });
+      return visible.length > 0 && visible.every((row) => row.querySelector('img')?.naturalWidth > 0);
+    },
+    null,
+    { timeout: 15000 },
+  );
+  const lazyState = await page.evaluate(() => {
+    const rows = [...document.querySelectorAll('#duplicatesList .duplicate-row')];
+    return {
+      broken: rows.filter((row) => {
+        const image = row.querySelector('img');
+        return image?.getAttribute('src') && image.naturalWidth === 0;
+      }).length,
+      unloaded: rows.filter((row) => !row.querySelector('img')?.getAttribute('src')).length,
+    };
+  });
+  assert.equal(lazyState.broken, 0, 'visible duplicate thumbnails must not be broken');
+  assert.ok(lazyState.unloaded > 20, 'rows far below the scroll port must stay unloaded');
+  await page.evaluate(() => {
+    const list = document.querySelector('#duplicatesList');
+    list.scrollTop = list.scrollHeight;
+  });
+  await page.waitForFunction(() => document.querySelectorAll('#duplicatesList .duplicate-group').length > 30, null, {
+    timeout: 15000,
+  });
+  await page.waitForFunction(
+    () => {
+      const list = document.querySelector('#duplicatesList');
+      const box = list.getBoundingClientRect();
+      const visible = [...list.querySelectorAll('.duplicate-row')].filter((row) => {
+        const rect = row.getBoundingClientRect();
+        return rect.bottom > box.top && rect.top < box.bottom;
+      });
+      return (
+        visible.length > 0 &&
+        visible.every((row) => {
+          const image = row.querySelector('img');
+          return Boolean(image?.getAttribute('src')) && image.naturalWidth > 0;
+        })
+      );
+    },
+    null,
+    { timeout: 15000 },
+  );
+  const afterScroll = await page.evaluate(() => {
+    const list = document.querySelector('#duplicatesList');
+    const box = list.getBoundingClientRect();
+    const rows = [...list.querySelectorAll('.duplicate-row')];
+    return rows.filter((row) => {
+      const rect = row.getBoundingClientRect();
+      return rect.bottom < box.top - 320 && !row.querySelector('img')?.getAttribute('src');
+    }).length;
+  });
+  assert.ok(afterScroll > 0, 'duplicate thumbnails scrolled far away must be released');
 }

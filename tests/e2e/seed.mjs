@@ -150,6 +150,65 @@ export async function addDuplicateImages(page, { folderName = 'travel' } = {}) {
   }, folderName);
 }
 
+/**
+ * Writes `pairs` unique byte-identical pairs into one folder, enough to make
+ * the duplicate dialog span several render chunks.
+ */
+export async function addDuplicatePairs(page, { pairs = 40, folderName = 'dupchunk', id = 'dupchunk-dir' } = {}) {
+  await page.evaluate(
+    async ({ pairs, folderName, id }) => {
+      const root = await navigator.storage.getDirectory();
+      const folder = await root.getDirectoryHandle(folderName, { create: true });
+      let seed = 12345;
+      const rand = () => {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        return seed / 0x7fffffff;
+      };
+      const paint = async (index) => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 160;
+        canvas.height = 120;
+        const context = canvas.getContext('2d');
+        context.fillStyle = `hsl(${(index * 37) % 360}, 60%, 25%)`;
+        context.fillRect(0, 0, 160, 120);
+        for (let n = 0; n < 8; n += 1) {
+          context.fillStyle = `hsl(${Math.floor(rand() * 360)}, 70%, ${20 + Math.floor(rand() * 60)}%)`;
+          context.fillRect(
+            Math.floor(rand() * 160),
+            Math.floor(rand() * 120),
+            10 + Math.floor(rand() * 50),
+            10 + Math.floor(rand() * 40),
+          );
+        }
+        return new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.7));
+      };
+      const write = async (name, blob) => {
+        const handle = await folder.getFileHandle(name, { create: true });
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+      };
+      for (let index = 0; index < pairs; index += 1) {
+        const blob = await paint(index);
+        await write(`pair-${index}-a.jpg`, blob);
+        await write(`pair-${index}-b.jpg`, blob);
+      }
+      const db = await new Promise((resolve, reject) => {
+        const request = indexedDB.open('shiguang-db');
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('sources', 'readwrite');
+        tx.objectStore('sources').put({ id, galleryId: 'default', name: folderName, handle: folder, enabled: true });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    },
+    { pairs, folderName, id },
+  );
+}
+
 /** Thumbnail cache facts: tiers, byte budget bookkeeping and stored dimensions. */
 export function thumbnailCacheInfo(page) {
   return page.evaluate(async () => {

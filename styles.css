@@ -708,6 +708,12 @@ h1 {
   overflow: auto;
 }
 
+.duplicates-more {
+  justify-self: center;
+  margin: 4px auto 10px;
+  font-size: 12px;
+}
+
 .duplicate-group {
   display: grid;
   gap: 6px;

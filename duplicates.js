@@ -20,6 +20,19 @@ export const duplicatesState = {
 /** cacheKey -> { quick?, full?, dhash?, width?, height?, flat? } */
 export const fingerprintCache = new Map();
 
+/** How many duplicate groups are appended per render chunk. */
+export const DUPLICATE_GROUP_CHUNK = 30;
+
+/** How many groups the dialog currently shows; kept across action re-renders. */
+let duplicatesRenderedGroups = 0;
+
+let duplicatesMoreObserver = null;
+
+let duplicateThumbObserver = null;
+
+/** Row image -> { image, glyph } for the lazy duplicate-row thumbnail loader. */
+const duplicateRowTargets = new WeakMap();
+
 export function setDuplicatesStatus(text) {
   duplicatesState.status = text;
   if (elements.duplicatesStatus) elements.duplicatesStatus.textContent = text;
@@ -503,10 +516,11 @@ export async function scanDuplicates() {
   if (duplicatesState.running) return;
   duplicatesState.running = true;
   duplicatesState.cancelled = false;
-  duplicatesState.scanned = false;
-  duplicatesState.exactGroups = [];
-  duplicatesState.similarGroups = [];
-  renderDuplicatesDialog();
+    duplicatesState.scanned = false;
+    duplicatesState.exactGroups = [];
+    duplicatesState.similarGroups = [];
+    duplicatesRenderedGroups = 0;
+    renderDuplicatesDialog();
   setDuplicatesStatus(t('duplicatesScanning'));
 
   try {
@@ -646,6 +660,65 @@ export async function rowThumbnailUrl(image) {
   return rememberObjectUrl(cachedKey, URL.createObjectURL(poster.blob));
 }
 
+function ensureDuplicateThumbObserver() {
+  if (duplicateThumbObserver) return duplicateThumbObserver;
+  duplicateThumbObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        const img = entry.target;
+        if (!img.isConnected) {
+          duplicateThumbObserver.unobserve(img);
+          continue;
+        }
+        if (entry.isIntersecting) loadDuplicateThumb(img);
+        else releaseDuplicateThumb(img);
+      }
+    },
+    { root: elements.duplicatesList, rootMargin: '320px 0px' },
+  );
+  return duplicateThumbObserver;
+}
+
+function loadDuplicateThumb(img) {
+  const target = duplicateRowTargets.get(img);
+  if (!target) return;
+  const state = img.dataset.thumbState;
+  if (state === 'loading' || state === 'loaded' || state === 'empty') return;
+  img.dataset.thumbState = 'loading';
+  rowThumbnailUrl(target.image)
+    .then((url) => {
+      if (!img.isConnected || img.dataset.thumbState !== 'loading') return;
+      if (!url) {
+        img.dataset.thumbState = 'empty';
+        target.glyph.hidden = false;
+        return;
+      }
+      img.dataset.thumbState = 'loaded';
+      img.src = url;
+    })
+    .catch(() => {
+      if (img.dataset.thumbState !== 'loading') return;
+      img.dataset.thumbState = 'empty';
+      target.glyph.hidden = false;
+    });
+}
+
+function releaseDuplicateThumb(img) {
+  if (!duplicateRowTargets.has(img)) return;
+  const state = img.dataset.thumbState;
+  if (state === 'released') return;
+  if (state === 'loading') {
+    // Invalidate the in-flight load so it cannot paint after the row left view.
+    img.dataset.thumbState = 'released';
+    return;
+  }
+  if (state !== 'loaded') return;
+  img.removeAttribute('src');
+  img.dataset.thumbState = 'released';
+  const target = duplicateRowTargets.get(img);
+  if (target) target.glyph.hidden = false;
+}
+
 export function createDuplicateRow(image, group) {
   const hidden = state.hidden.has(image.key);
   const row = document.createElement('div');
@@ -671,17 +744,23 @@ export function createDuplicateRow(image, group) {
   glyph.textContent = image.kind === 'video' ? '\u25B6' : '\u25A1';
   const img = document.createElement('img');
   img.alt = '';
-  img.loading = 'lazy';
   img.decoding = 'async';
   img.addEventListener('load', () => {
     glyph.hidden = true;
   });
+  img.addEventListener('error', () => {
+    img.dataset.thumbState = 'empty';
+    img.removeAttribute('src');
+    glyph.hidden = false;
+  });
   thumb.append(img, glyph);
-  rowThumbnailUrl(image)
-    .then((url) => {
-      if (url && img.isConnected) img.src = url;
-    })
-    .catch(() => {});
+  if (image.kind === 'video') {
+    img.dataset.thumbState = 'empty';
+  } else {
+    img.dataset.thumbState = 'idle';
+    duplicateRowTargets.set(img, { image, glyph });
+    ensureDuplicateThumbObserver().observe(img);
+  }
 
   const info = document.createElement('div');
   info.className = 'duplicate-info';
@@ -748,8 +827,15 @@ export function renderDuplicatesDialog() {
     return;
   }
 
+  const previousScroll = elements.duplicatesDialog.open ? elements.duplicatesList.scrollTop : 0;
+  if (duplicateThumbObserver) duplicateThumbObserver.disconnect();
+  if (duplicatesMoreObserver) {
+    duplicatesMoreObserver.disconnect();
+    duplicatesMoreObserver = null;
+  }
   elements.duplicatesList.replaceChildren();
   if (!duplicatesState.scanned) {
+    duplicatesRenderedGroups = 0;
     if (!duplicatesState.status) setDuplicatesStatus(t('duplicatesHint'));
     renderDuplicatesActions();
     return;
@@ -784,14 +870,62 @@ export function renderDuplicatesDialog() {
     elements.duplicatesList.appendChild(section);
   };
 
-  for (const group of exactGroups) {
-    const wasted = group.slice(1).reduce((total, image) => total + (image.size || 0), 0);
-    appendGroup(t('exactGroup')(group.length, formatBytes(wasted)), group);
+  const entries = [
+    ...exactGroups.map((items) => {
+      const wasted = items.slice(1).reduce((total, image) => total + (image.size || 0), 0);
+      return { heading: t('exactGroup')(items.length, formatBytes(wasted)), items };
+    }),
+    ...similarGroups.map((items) => ({ heading: t('similarGroup')(items.length), items })),
+  ];
+
+  // Thousands of duplicate groups must not build thousands of rows (and their
+  // thumbnails) in one synchronous pass. Append a chunk and let the scroll
+  // container pull in the next one when its sentinel approaches.
+  const renderMoreButton = () => {
+    if (duplicatesMoreObserver) {
+      duplicatesMoreObserver.disconnect();
+      duplicatesMoreObserver = null;
+    }
+    if (duplicatesRenderedGroups >= entries.length) return;
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'text-button duplicates-more';
+    more.textContent = t('duplicatesLoadMore')(duplicatesRenderedGroups, entries.length);
+    const observer = new IntersectionObserver(
+      (observed) => {
+        if (observed.some((entry) => entry.isIntersecting)) activate();
+      },
+      { root: elements.duplicatesList, rootMargin: '400px 0px' },
+    );
+    const activate = () => {
+      observer.disconnect();
+      if (duplicatesMoreObserver === observer) duplicatesMoreObserver = null;
+      more.remove();
+      loadMore();
+    };
+    more.onclick = activate;
+    duplicatesMoreObserver = observer;
+    elements.duplicatesList.appendChild(more);
+    observer.observe(more);
+  };
+
+  const loadMore = () => {
+    const next = Math.min(entries.length, duplicatesRenderedGroups + DUPLICATE_GROUP_CHUNK);
+    for (let index = duplicatesRenderedGroups; index < next; index += 1) {
+      appendGroup(entries[index].heading, entries[index].items);
+    }
+    duplicatesRenderedGroups = next;
+    renderMoreButton();
+  };
+
+  const initial = Math.min(entries.length, Math.max(DUPLICATE_GROUP_CHUNK, duplicatesRenderedGroups));
+  for (let index = 0; index < initial; index += 1) {
+    appendGroup(entries[index].heading, entries[index].items);
   }
-  for (const group of similarGroups) {
-    appendGroup(t('similarGroup')(group.length), group);
-  }
+  duplicatesRenderedGroups = initial;
+  renderMoreButton();
   renderDuplicatesActions();
+  if (previousScroll > 0) elements.duplicatesList.scrollTop = previousScroll;
 }
 
 export const compareUrls = new Set();
@@ -1302,5 +1436,11 @@ elements.compareDialog.addEventListener('close', closeCompare);
 elements.duplicatesDialog.addEventListener('close', () => {
   // The groups live in duplicatesState; releasing the row DOM frees the
   // decoded thumbnails while the dialog is closed.
+  if (duplicateThumbObserver) duplicateThumbObserver.disconnect();
+  if (duplicatesMoreObserver) {
+    duplicatesMoreObserver.disconnect();
+    duplicatesMoreObserver = null;
+  }
+  duplicatesRenderedGroups = 0;
   elements.duplicatesList.replaceChildren();
 });
