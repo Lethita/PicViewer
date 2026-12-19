@@ -176,6 +176,30 @@ export function hammingDistanceHex(left, right) {
 }
 
 /**
+ * Worst pairwise dHash distance inside one group. Similar groups are built by
+ * transitive closure, so members can be farther apart than the scan threshold.
+ * @param {string[]} hashes
+ */
+export function maxHammingDistance(hashes) {
+  if (!Array.isArray(hashes) || hashes.length < 2) return Infinity;
+  let worst = 0;
+  for (let left = 0; left < hashes.length; left += 1) {
+    for (let right = left + 1; right < hashes.length; right += 1) {
+      const distance = hammingDistanceHex(hashes[left], hashes[right]);
+      if (!Number.isFinite(distance)) return Infinity;
+      if (distance > worst) worst = distance;
+    }
+  }
+  return worst;
+}
+
+/** Buckets a group's worst dHash distance: <=2 high, <=4 medium, otherwise low. */
+export function similarityLevelForDistance(distance) {
+  if (!Number.isFinite(distance) || distance > 4) return 'low';
+  return distance <= 2 ? 'high' : 'medium';
+}
+
+/**
  * Difference hash from a 9x8 grayscale grid (row-major, 72 values): each of
  * the 64 bits says whether a pixel is brighter than its right neighbour.
  * @param {number[]} grid

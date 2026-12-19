@@ -727,6 +727,43 @@ h1 {
   font-size: 12px;
 }
 
+.duplicates-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.duplicates-levels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.duplicates-level-chip {
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.duplicates-level-chip:disabled {
+  opacity: .4;
+  cursor: not-allowed;
+}
+
+.duplicates-batch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.duplicates-batch .text-button {
+  font-size: 12px;
+}
+
 .duplicate-group {
   display: grid;
   gap: 6px;
@@ -746,6 +783,21 @@ h1 {
 .duplicate-group-head .text-button {
   font-size: 12px;
   font-weight: 600;
+}
+
+.duplicate-group-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.duplicate-group-check {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  accent-color: var(--lime);
+  cursor: pointer;
 }
 
 .text-button.danger {

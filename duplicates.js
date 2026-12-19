@@ -4,7 +4,7 @@ import { confirmAction, directoryMap, elements, galleryName, imageCache, objectU
 import { dbGet, dbPut, getThumbnail, loadSources, pruneFingerprints, putThumbnail, writeCachedIndex } from './db.js';
 import { buildImages, dhashOfBlob, dhashOfFile, fileFor, fullHashOfFile, makeThumbnail, quickHashOfFile } from './media.js';
 import { collectImages, readIndexedImages, refreshSources, renderShell, scanDirectory, setImages } from './gallery.js';
-import { formatBytes, groupExactDuplicates, groupSimilarImages, hammingDistanceHex, sameImageSet, sizeCollisions, thumbKeyFor } from './shared.js';
+import { formatBytes, groupExactDuplicates, groupSimilarImages, hammingDistanceHex, maxHammingDistance, sameImageSet, similarityLevelForDistance, sizeCollisions, thumbKeyFor } from './shared.js';
 import * as native from './native.js';
 
 export const duplicatesState = {
@@ -15,6 +15,7 @@ export const duplicatesState = {
   similarGroups: [],
   selected: new Set(),
   compare: null,
+  levelFilter: 'all',
 };
 
 /** cacheKey -> { quick?, full?, dhash?, width?, height?, flat? } */
@@ -32,6 +33,39 @@ let duplicateThumbObserver = null;
 
 /** Row image -> { image, glyph } for the lazy duplicate-row thumbnail loader. */
 const duplicateRowTargets = new WeakMap();
+
+/** Groups currently shown by the similarity-level filter. */
+let duplicatesFilteredGroups = [];
+
+/** Group array -> { level, distance } (invalidated naturally by pruning copies). */
+const similarityInfoCache = new WeakMap();
+
+function similarityLevelLabel(level) {
+  switch (level) {
+    case 'high':
+      return t('similarityLevelHigh');
+    case 'medium':
+      return t('similarityLevelMedium');
+    case 'low':
+      return t('similarityLevelLow');
+    default:
+      return t('similarityLevelExact');
+  }
+}
+
+function similarityInfoForGroup(group) {
+  const cached = similarityInfoCache.get(group);
+  if (cached) return cached;
+  const hashes = [];
+  for (const image of group) {
+    const dhash = fingerprintCache.get(image.cacheKey)?.dhash;
+    if (dhash) hashes.push(dhash);
+  }
+  const distance = maxHammingDistance(hashes);
+  const info = { level: similarityLevelForDistance(distance), distance };
+  similarityInfoCache.set(group, info);
+  return info;
+}
 
 export function setDuplicatesStatus(text) {
   duplicatesState.status = text;
@@ -524,6 +558,8 @@ export async function scanDuplicates() {
     duplicatesState.scanned = false;
     duplicatesState.exactGroups = [];
     duplicatesState.similarGroups = [];
+    duplicatesState.levelFilter = 'all';
+    duplicatesFilteredGroups = [];
     duplicatesRenderedGroups = 0;
     renderDuplicatesDialog();
   setDuplicatesStatus(t('duplicatesScanning'));
@@ -733,11 +769,12 @@ export function createDuplicateRow(image, group) {
   check.type = 'checkbox';
   check.className = 'duplicate-check';
   check.checked = duplicatesState.selected.has(image.key);
+  check.dataset.imageKey = image.key;
   check.setAttribute('aria-label', image.name);
   check.onchange = () => {
     if (check.checked) duplicatesState.selected.add(image.key);
     else duplicatesState.selected.delete(image.key);
-    renderDuplicatesActions();
+    syncDuplicateSelectionDom();
   };
 
   const thumb = document.createElement('button');
@@ -811,6 +848,82 @@ export function renderDuplicatesActions() {
   const trashable = selected.filter((image) => image.absolutePath);
   elements.duplicatesTrashButton.hidden = duplicatesState.running || trashable.length === 0;
   elements.duplicatesTrashButton.textContent = t('duplicatesTrashSelected')(trashable.length);
+  renderDuplicatesBatchControls();
+}
+
+function renderDuplicatesBatchControls() {
+  const selectAll = elements.duplicatesSelectAllButton;
+  const keepBest = elements.duplicatesKeepBestButton;
+  if (!selectAll || !keepBest) return;
+  const available =
+    duplicatesState.scanned && !duplicatesState.running && duplicatesFilteredGroups.length > 0;
+  selectAll.hidden = !available;
+  keepBest.hidden = !available;
+  if (!available) return;
+  const selectable = duplicatesFilteredGroups.flat();
+  const allSelected =
+    selectable.length > 0 && selectable.every((image) => duplicatesState.selected.has(image.key));
+  selectAll.textContent = allSelected ? t('duplicatesClearSelection') : t('duplicatesSelectAll');
+  selectAll.dataset.mode = allSelected ? 'clear' : 'all';
+  const hideable = duplicatesFilteredGroups.reduce(
+    (total, group) => total + Math.max(0, group.length - 1),
+    0,
+  );
+  keepBest.textContent = t('duplicatesKeepBestAll')(duplicatesFilteredGroups.length);
+  keepBest.disabled = hideable === 0;
+  keepBest.dataset.hideable = String(hideable);
+}
+
+function syncDuplicateSelectionDom() {
+  const list = elements.duplicatesList;
+  if (list) {
+    for (const section of list.querySelectorAll('.duplicate-group')) {
+      const checks = [...section.querySelectorAll('.duplicate-check')];
+      let selectedCount = 0;
+      for (const check of checks) {
+        const selected = duplicatesState.selected.has(check.dataset.imageKey);
+        check.checked = selected;
+        if (selected) selectedCount += 1;
+      }
+      const groupCheck = section.querySelector('.duplicate-group-check');
+      if (groupCheck) {
+        groupCheck.checked = checks.length > 0 && selectedCount === checks.length;
+        groupCheck.indeterminate = selectedCount > 0 && selectedCount < checks.length;
+      }
+    }
+  }
+  renderDuplicatesActions();
+}
+
+async function keepOnePerFilteredGroup() {
+  const groups = duplicatesFilteredGroups.filter((group) => group.length > 1);
+  if (!groups.length) return;
+  const hideCount = groups.reduce((total, group) => total + group.length - 1, 0);
+  const confirmed = await confirmAction(t('confirmKeepBestBatch')(hideCount));
+  if (!confirmed) return;
+  let changed = false;
+  let hidden = 0;
+  for (const group of groups) {
+    const bestKey = suggestedKeepKey(group) || group[0]?.key;
+    for (const image of group) {
+      if (image.key === bestKey) {
+        if (state.hidden.has(image.key)) {
+          state.hidden.delete(image.key);
+          changed = true;
+        }
+        continue;
+      }
+      if (!state.hidden.has(image.key)) {
+        state.hidden.add(image.key);
+        changed = true;
+        hidden += 1;
+      }
+    }
+  }
+  duplicatesState.selected.clear();
+  if (changed) persistHiddenState();
+  renderDuplicatesDialog();
+  if (hidden) toast(t('duplicatesKeptOne')(hidden));
 }
 
 export function renderDuplicatesDialog() {
@@ -829,6 +942,9 @@ export function renderDuplicatesDialog() {
     ]) {
       button.hidden = true;
     }
+    duplicatesFilteredGroups = [];
+    if (elements.duplicatesLevels) elements.duplicatesLevels.replaceChildren();
+    renderDuplicatesBatchControls();
     return;
   }
 
@@ -841,6 +957,8 @@ export function renderDuplicatesDialog() {
   elements.duplicatesList.replaceChildren();
   if (!duplicatesState.scanned) {
     duplicatesRenderedGroups = 0;
+    duplicatesFilteredGroups = [];
+    if (elements.duplicatesLevels) elements.duplicatesLevels.replaceChildren();
     if (!duplicatesState.status) setDuplicatesStatus(t('duplicatesHint'));
     renderDuplicatesActions();
     return;
@@ -857,31 +975,103 @@ export function renderDuplicatesDialog() {
       : t('duplicatesNone'),
   );
 
+  const similarInfo = similarGroups.map((group) => ({ group, info: similarityInfoForGroup(group) }));
+  const levelCounts = {
+    all: exactGroups.length + similarGroups.length,
+    exact: exactGroups.length,
+    high: 0,
+    medium: 0,
+    low: 0,
+  };
+  for (const item of similarInfo) levelCounts[item.info.level] += 1;
+  if (duplicatesState.levelFilter !== 'all' && levelCounts[duplicatesState.levelFilter] === 0) {
+    duplicatesState.levelFilter = 'all';
+  }
+  const filter = duplicatesState.levelFilter;
+  if (elements.duplicatesLevels) {
+    elements.duplicatesLevels.replaceChildren();
+    for (const [id, label, count] of [
+      ['all', t('similarityLevelAll'), levelCounts.all],
+      ['exact', t('similarityLevelExact'), levelCounts.exact],
+      ['high', t('similarityLevelHigh'), levelCounts.high],
+      ['medium', t('similarityLevelMedium'), levelCounts.medium],
+      ['low', t('similarityLevelLow'), levelCounts.low],
+    ]) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = `chip-button duplicates-level-chip${id === filter ? ' active' : ''}`;
+      chip.textContent = `${label} ${count}`;
+      chip.setAttribute('aria-pressed', String(id === filter));
+      chip.disabled = id !== 'all' && count === 0;
+      chip.onclick = () => {
+        if (duplicatesState.levelFilter === id) return;
+        duplicatesState.levelFilter = id;
+        duplicatesRenderedGroups = 0;
+        renderDuplicatesDialog();
+      };
+      elements.duplicatesLevels.appendChild(chip);
+    }
+  }
+
   const appendGroup = (heading, items) => {
     const section = document.createElement('div');
     section.className = 'duplicate-group';
     const head = document.createElement('div');
     head.className = 'duplicate-group-head';
+    const title = document.createElement('span');
+    title.className = 'duplicate-group-title';
+    const select = document.createElement('input');
+    select.type = 'checkbox';
+    select.className = 'duplicate-group-check';
+    select.setAttribute('aria-label', t('duplicatesSelectGroup'));
+    const selectedCount = items.filter((image) => duplicatesState.selected.has(image.key)).length;
+    select.checked = selectedCount === items.length;
+    select.indeterminate = selectedCount > 0 && selectedCount < items.length;
+    select.onchange = () => {
+      for (const image of items) {
+        if (select.checked) duplicatesState.selected.add(image.key);
+        else duplicatesState.selected.delete(image.key);
+      }
+      syncDuplicateSelectionDom();
+    };
     const label = document.createElement('span');
     label.textContent = heading;
+    title.append(select, label);
     const compare = document.createElement('button');
     compare.type = 'button';
     compare.className = 'text-button duplicate-group-compare';
     compare.textContent = t('duplicatesCompare');
     compare.onclick = () => openCompare(items, items[0]?.key);
-    head.append(label, compare);
+    head.append(title, compare);
     section.appendChild(head);
     items.forEach((image) => section.appendChild(createDuplicateRow(image, items)));
     elements.duplicatesList.appendChild(section);
   };
 
+  const levelOrder = { high: 0, medium: 1, low: 2 };
+  const distanceRank = (info) => (Number.isFinite(info.distance) ? info.distance : 99);
+  const visibleExact = filter === 'all' || filter === 'exact' ? exactGroups : [];
+  const visibleSimilar =
+    filter === 'all' ? similarInfo : filter === 'exact' ? [] : similarInfo.filter((item) => item.info.level === filter);
+  visibleSimilar.sort(
+    (left, right) =>
+      levelOrder[left.info.level] - levelOrder[right.info.level] ||
+      distanceRank(left.info) - distanceRank(right.info) ||
+      right.group.length - left.group.length,
+  );
   const entries = [
-    ...exactGroups.map((items) => {
+    ...visibleExact.map((items) => {
       const wasted = items.slice(1).reduce((total, image) => total + (image.size || 0), 0);
       return { heading: t('exactGroup')(items.length, formatBytes(wasted)), items };
     }),
-    ...similarGroups.map((items) => ({ heading: t('similarGroup')(items.length), items })),
+    ...visibleSimilar.map(({ group: items, info }) => ({
+      heading: `${t('similarGroup')(items.length)} · ${similarityLevelLabel(info.level)}（${t('similarityDistance')(
+        Number.isFinite(info.distance) ? info.distance : '?',
+      )}）`,
+      items,
+    })),
   ];
+  duplicatesFilteredGroups = entries.map((entry) => entry.items);
 
   // Thousands of duplicate groups must not build thousands of rows (and their
   // thumbnails) in one synchronous pass. Append a chunk and let the scroll
@@ -1116,7 +1306,9 @@ export function compareVerdict(images) {
         worst = Math.max(worst, hammingDistanceHex(hashes[left], hashes[right]));
       }
     }
-    if (Number.isFinite(worst)) return t('compareSimilar')(worst);
+    if (Number.isFinite(worst)) {
+      return t('compareSimilar')(similarityLevelLabel(similarityLevelForDistance(worst)), worst);
+    }
   }
   return t('compareDifferent');
 }
@@ -1421,6 +1613,17 @@ elements.duplicatesCancelButton.onclick = () => {
   duplicatesState.cancelled = true;
   setDuplicatesStatus(t('duplicatesCancelled'));
 };
+elements.duplicatesSelectAllButton.onclick = () => {
+  const selectable = duplicatesFilteredGroups.flat();
+  if (!selectable.length) return;
+  const allSelected = selectable.every((image) => duplicatesState.selected.has(image.key));
+  if (allSelected) duplicatesState.selected.clear();
+  else for (const image of selectable) duplicatesState.selected.add(image.key);
+  syncDuplicateSelectionDom();
+};
+elements.duplicatesKeepBestButton.onclick = () => {
+  keepOnePerFilteredGroup();
+};
 elements.duplicatesRestoreButton.onclick = () => restoreHidden();
 elements.duplicatesCompareButton.onclick = () => {
   const selected = selectedImages();
@@ -1447,5 +1650,9 @@ elements.duplicatesDialog.addEventListener('close', () => {
     duplicatesMoreObserver = null;
   }
   duplicatesRenderedGroups = 0;
+  duplicatesFilteredGroups = [];
+  duplicatesState.levelFilter = 'all';
+  if (elements.duplicatesLevels) elements.duplicatesLevels.replaceChildren();
   elements.duplicatesList.replaceChildren();
+  renderDuplicatesBatchControls();
 });

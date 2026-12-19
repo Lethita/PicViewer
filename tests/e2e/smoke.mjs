@@ -569,6 +569,7 @@ export async function runSmoke(page, { log = console.log } = {}) {
 
   // ------------------------------------------------------- duplicate list --
   step('duplicates: large result sets render in chunks and lazy-load thumbnails');
+  await addDuplicateImages(page, { folderName: 'dupchunk' });
   await addDuplicatePairs(page, { pairs: 40 });
   await page.reload({ waitUntil: 'load' });
   await page.waitForSelector('.photo-card.is-loaded', { timeout: 30000 });
@@ -621,6 +622,42 @@ export async function runSmoke(page, { log = console.log } = {}) {
   });
   assert.equal(lazyState.broken, 0, 'visible duplicate thumbnails must not be broken');
   assert.ok(lazyState.unloaded > 20, 'rows far below the scroll port must stay unloaded');
+
+  const levelChips = await page.locator('.duplicates-level-chip').allTextContents();
+  assert.equal(levelChips.length, 5, 'duplicate results are grouped into similarity levels');
+  assert.match(levelChips[0], /^全部 \d+$/);
+  assert.match(levelChips[1], /^完全相同 \d+$/);
+  const similarLevelLabel = await page.evaluate(() => {
+    const chip = [...document.querySelectorAll('.duplicates-level-chip')].find((button) => {
+      const text = button.textContent || '';
+      return !text.startsWith('全部') && !text.startsWith('完全相同') && !button.disabled;
+    });
+    if (!chip) return null;
+    chip.click();
+    return (chip.textContent || '').split(' ')[0];
+  });
+  assert.ok(similarLevelLabel, 'expected at least one non-empty visual similarity level');
+  await page.waitForFunction(
+    (label) => {
+      const groups = [...document.querySelectorAll('#duplicatesList .duplicate-group')];
+      return (
+        groups.length > 0 &&
+        groups.every((group) => {
+          const heading = group.querySelector('.duplicate-group-head')?.textContent || '';
+          return heading.includes('视觉相似') && heading.includes(label);
+        })
+      );
+    },
+    similarLevelLabel,
+    { timeout: 15000 },
+  );
+  await page.locator('.duplicates-level-chip', { hasText: '全部' }).click();
+  await page.waitForFunction(() => {
+    const active = document.querySelector('.duplicates-level-chip.active');
+    return Boolean(active && (active.textContent || '').startsWith('全部'));
+  });
+  await page.waitForFunction(() => document.querySelectorAll('#duplicatesList .duplicate-group').length > 0);
+
   await page.evaluate(() => {
     const list = document.querySelector('#duplicatesList');
     list.scrollTop = list.scrollHeight;
@@ -657,4 +694,43 @@ export async function runSmoke(page, { log = console.log } = {}) {
     }).length;
   });
   assert.ok(afterScroll > 0, 'duplicate thumbnails scrolled far away must be released');
+
+  const firstGroup = page.locator('#duplicatesList .duplicate-group').first();
+  const firstGroupRows = await firstGroup.locator('.duplicate-row').count();
+  await firstGroup.locator('.duplicate-group-check').check();
+  assert.equal(await firstGroup.locator('.duplicate-check:checked').count(), firstGroupRows);
+  assert.equal(await page.locator('#duplicatesCompareButton').isVisible(), true);
+  assert.match(
+    await page.locator('#duplicatesCompareButton').textContent(),
+    new RegExp(`对比所选（${firstGroupRows}）`),
+  );
+  await firstGroup.locator('.duplicate-group-check').uncheck();
+  assert.equal(await page.locator('#duplicatesCompareButton').isVisible(), false);
+
+  await page.locator('#duplicatesSelectAllButton').click();
+  assert.match(await page.locator('#duplicatesCompareButton').textContent(), /对比所选（[1-9]\d*）/);
+  assert.equal(await page.locator('#duplicatesSelectAllButton').textContent(), '取消全选');
+  await page.locator('#duplicatesSelectAllButton').click();
+  assert.equal(await page.locator('#duplicatesCompareButton').isVisible(), false);
+  assert.equal(await page.locator('#duplicatesSelectAllButton').textContent(), '全选当前');
+
+  await page.locator('.duplicates-level-chip', { hasText: '完全相同' }).click();
+  await page.waitForFunction(() => {
+    const active = document.querySelector('.duplicates-level-chip.active');
+    return Boolean(active && (active.textContent || '').startsWith('完全相同'));
+  });
+  await page.waitForFunction(() => document.querySelectorAll('#duplicatesList .duplicate-group').length > 0);
+  const hiddenBefore = await page.locator('#duplicatesList .duplicate-row.is-hidden').count();
+  await page.locator('#duplicatesKeepBestButton').click();
+  await page.waitForSelector('#confirmDialog[open]');
+  assert.match(await page.locator('#confirmText').textContent(), /每组保留一张/);
+  await page.locator('#confirmOk').click();
+  await page.waitForFunction(
+    () => /每组保留一张/.test(document.querySelector('#toast')?.textContent || ''),
+    null,
+    { timeout: 10000 },
+  );
+  const hiddenAfter = await page.locator('#duplicatesList .duplicate-row.is-hidden').count();
+  assert.ok(hiddenAfter > hiddenBefore, 'batch keep should hide the other copies');
+  assert.equal(await page.locator('#duplicatesRestoreButton').isVisible(), true);
 }

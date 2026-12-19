@@ -21,12 +21,14 @@ import {
   groupSimilarImages,
   hammingDistanceHex,
   isFlatGrid,
+  maxHammingDistance,
   mediaKindFor,
   planThumbnailEvictions,
   sameImageSet,
   shortestColumn,
   shuffle,
   sizeCollisions,
+  similarityLevelForDistance,
   sortImages,
   thumbKeyFor,
   thumbnailWidthFor,
@@ -340,6 +342,24 @@ test('groupSimilarImages compares every pair once maxDistance reaches 16', () =>
     0,
     'the maxDistance guard still rejects hashes that are farther apart',
   );
+});
+
+test('similarityLevelForDistance buckets distances into high, medium and low', () => {
+  assert.equal(similarityLevelForDistance(0), 'high');
+  assert.equal(similarityLevelForDistance(1), 'high');
+  assert.equal(similarityLevelForDistance(2), 'high');
+  assert.equal(similarityLevelForDistance(3), 'medium');
+  assert.equal(similarityLevelForDistance(4), 'medium');
+  assert.equal(similarityLevelForDistance(5), 'low');
+  assert.equal(similarityLevelForDistance(6), 'low');
+  assert.equal(similarityLevelForDistance(Number.POSITIVE_INFINITY), 'low');
+});
+
+test('maxHammingDistance returns the worst pair inside a group', () => {
+  assert.equal(maxHammingDistance(['0000', '0000', '0001']), 1);
+  assert.equal(maxHammingDistance(['0000', '0001', '00ff']), 8);
+  assert.equal(maxHammingDistance(['0000']), Number.POSITIVE_INFINITY);
+  assert.equal(maxHammingDistance(['0000', 'zzzz']), Number.POSITIVE_INFINITY);
 });
 
 test('devVersion bumps the patch and appends -dev', () => {

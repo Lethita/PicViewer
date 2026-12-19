@@ -106,6 +106,13 @@
     <dialog id="duplicatesDialog" class="dialog dialog-wide">
       <div class="dialog-head"><div><p class="eyebrow" data-i18n="duplicates">重复图片</p><h2 data-i18n="duplicatesTitle">查找重复</h2></div><button class="close-button" type="button" data-close="duplicatesDialog" data-i18n-aria="close" aria-label="关闭">×</button></div>
       <p id="duplicatesStatus" class="duplicates-status"></p>
+      <div id="duplicatesControls" class="duplicates-controls">
+        <div id="duplicatesLevels" class="duplicates-levels" role="group" data-i18n-aria="duplicatesLevels" aria-label="相似等级"></div>
+        <div class="duplicates-batch">
+          <button id="duplicatesSelectAllButton" class="text-button" type="button" hidden></button>
+          <button id="duplicatesKeepBestButton" class="text-button" type="button" hidden></button>
+        </div>
+      </div>
       <div id="duplicatesList" class="duplicates-list"></div>
       <div class="dialog-actions">
         <button id="duplicatesCompareButton" class="primary-button" type="button" hidden>对比所选</button>
