@@ -665,6 +665,37 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   await page.keyboard.press('Escape');
   await page.waitForTimeout(200);
 
+  step('native: batch keep-one moves every other copy to the trash');
+  await page.locator('#duplicatesButton').click();
+  await page.waitForSelector('#duplicatesDialog[open]');
+  await page.waitForFunction(() => document.querySelectorAll('#duplicatesList .duplicate-group').length > 0);
+  const batchTrashButton = page.locator('#duplicatesKeepBestTrashButton');
+  assert.equal(await batchTrashButton.isVisible(), true, 'the native build exposes batch trash');
+  const trashCallsBefore = await page.evaluate(
+    () => window.__mockCalls.filter((call) => call.command === 'trash_files').length,
+  );
+  const scansBefore = await page.evaluate(
+    () => window.__mockCalls.filter((call) => call.command === 'scan_folder').length,
+  );
+  await batchTrashButton.click();
+  await page.waitForSelector('#confirmDialog[open]');
+  assert.match(await page.locator('#confirmText').textContent(), /回收站/);
+  await page.locator('#confirmOk').click();
+  await page.waitForFunction(
+    (before) => window.__mockCalls.filter((call) => call.command === 'trash_files').length > before,
+    trashCallsBefore,
+    { timeout: 15000 },
+  );
+  await page.waitForFunction(
+    (before) => window.__mockCalls.filter((call) => call.command === 'scan_folder').length > before,
+    scansBefore,
+    { timeout: 15000 },
+  );
+  await page.waitForTimeout(400);
+  assert.match(await page.locator('#toast').textContent(), /回收站/);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+
   step('native: slideshow keeps advancing through images and restores fullscreen on close');
   await page.selectOption('#kindFilter', 'image');
   await page.waitForTimeout(400);

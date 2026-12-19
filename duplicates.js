@@ -854,11 +854,13 @@ export function renderDuplicatesActions() {
 function renderDuplicatesBatchControls() {
   const selectAll = elements.duplicatesSelectAllButton;
   const keepBest = elements.duplicatesKeepBestButton;
+  const keepBestTrash = elements.duplicatesKeepBestTrashButton;
   if (!selectAll || !keepBest) return;
   const available =
     duplicatesState.scanned && !duplicatesState.running && duplicatesFilteredGroups.length > 0;
   selectAll.hidden = !available;
   keepBest.hidden = !available;
+  if (keepBestTrash) keepBestTrash.hidden = !available;
   if (!available) return;
   const selectable = duplicatesFilteredGroups.flat();
   const allSelected =
@@ -872,6 +874,12 @@ function renderDuplicatesBatchControls() {
   keepBest.textContent = t('duplicatesKeepBestAll')(duplicatesFilteredGroups.length);
   keepBest.disabled = hideable === 0;
   keepBest.dataset.hideable = String(hideable);
+  if (keepBestTrash) {
+    const canTrash = native.available();
+    keepBestTrash.hidden = !canTrash;
+    keepBestTrash.textContent = t('duplicatesKeepBestTrashAll')(duplicatesFilteredGroups.length);
+    keepBestTrash.disabled = hideable === 0;
+  }
 }
 
 function syncDuplicateSelectionDom() {
@@ -895,6 +903,10 @@ function syncDuplicateSelectionDom() {
   renderDuplicatesActions();
 }
 
+function keeperKeyForGroup(group) {
+  return suggestedKeepKey(group) || group[0]?.key || null;
+}
+
 async function keepOnePerFilteredGroup() {
   const groups = duplicatesFilteredGroups.filter((group) => group.length > 1);
   if (!groups.length) return;
@@ -904,7 +916,7 @@ async function keepOnePerFilteredGroup() {
   let changed = false;
   let hidden = 0;
   for (const group of groups) {
-    const bestKey = suggestedKeepKey(group) || group[0]?.key;
+    const bestKey = keeperKeyForGroup(group);
     for (const image of group) {
       if (image.key === bestKey) {
         if (state.hidden.has(image.key)) {
@@ -924,6 +936,69 @@ async function keepOnePerFilteredGroup() {
   if (changed) persistHiddenState();
   renderDuplicatesDialog();
   if (hidden) toast(t('duplicatesKeptOne')(hidden));
+}
+
+async function keepOnePerFilteredGroupAndTrash() {
+  if (!native.available()) return;
+  const groups = duplicatesFilteredGroups.filter((group) => group.length > 1);
+  if (!groups.length) return;
+  const targets = [];
+  const fallbackHides = [];
+  const keepers = [];
+  for (const group of groups) {
+    const bestKey = keeperKeyForGroup(group);
+    if (!bestKey) continue;
+    keepers.push(bestKey);
+    for (const image of group) {
+      if (image.key === bestKey) continue;
+      if (image.absolutePath) targets.push(image);
+      else fallbackHides.push(image);
+    }
+  }
+  if (!targets.length) {
+    // Handle-backed images have no file path; degrade to the hide-only batch.
+    if (fallbackHides.length) keepOnePerFilteredGroup();
+    return;
+  }
+  const confirmed = await confirmAction(t('confirmKeepBestTrashBatch')(targets.length));
+  if (!confirmed) return;
+  const results = await native.trashFiles(targets.map((image) => image.absolutePath)).catch(() => null);
+  const succeeded = [];
+  let failed = 0;
+  if (!results) {
+    failed = targets.length;
+  } else {
+    targets.forEach((image, index) => {
+      if (results[index]) failed += 1;
+      else succeeded.push(image);
+    });
+  }
+  let changed = false;
+  for (const key of keepers) {
+    if (state.hidden.delete(key)) changed = true;
+  }
+  for (const image of succeeded) {
+    if (state.hidden.delete(image.key)) changed = true;
+  }
+  for (const image of fallbackHides) {
+    if (!state.hidden.has(image.key)) {
+      state.hidden.add(image.key);
+      changed = true;
+    }
+  }
+  duplicatesState.selected.clear();
+  const removedKeys = new Set(succeeded.map((image) => image.key));
+  if (removedKeys.size) {
+    if (changed) persistHiddenState();
+    pruneDuplicates(removedKeys);
+    await refreshSources([...new Set(succeeded.map((image) => image.directoryId))]);
+    toast(t('duplicatesTrashed')(succeeded.length));
+  } else if (changed) {
+    persistHiddenState();
+  }
+  if (failed) toast(t('duplicatesTrashFailed')(failed));
+  renderDuplicatesDialog();
+  if (elements.compareDialog.open) renderCompare();
 }
 
 export function renderDuplicatesDialog() {
@@ -1623,6 +1698,9 @@ elements.duplicatesSelectAllButton.onclick = () => {
 };
 elements.duplicatesKeepBestButton.onclick = () => {
   keepOnePerFilteredGroup();
+};
+elements.duplicatesKeepBestTrashButton.onclick = () => {
+  keepOnePerFilteredGroupAndTrash();
 };
 elements.duplicatesRestoreButton.onclick = () => restoreHidden();
 elements.duplicatesCompareButton.onclick = () => {

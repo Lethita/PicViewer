@@ -92,6 +92,7 @@ export const elements = {
   duplicatesLevels: $('#duplicatesLevels'),
   duplicatesSelectAllButton: $('#duplicatesSelectAllButton'),
   duplicatesKeepBestButton: $('#duplicatesKeepBestButton'),
+  duplicatesKeepBestTrashButton: $('#duplicatesKeepBestTrashButton'),
   duplicatesList: $('#duplicatesList'),
   duplicatesScanButton: $('#duplicatesScanButton'),
   duplicatesCancelButton: $('#duplicatesCancelButton'),

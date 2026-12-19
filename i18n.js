@@ -85,6 +85,9 @@ export const messages = {
     confirmKeepBestBatch: (count) =>
       `将隐藏 ${count} 张重复图片，每组保留一张，确定吗？隐藏后可用“恢复隐藏”撤销。`,
     duplicatesKeptOne: (count) => `已隐藏 ${count} 张，每组保留一张`,
+    duplicatesKeepBestTrashAll: (count) => `每组保留一张并移到回收站（${count} 组）`,
+    confirmKeepBestTrashBatch: (count) =>
+      `每组保留一张，并把其余 ${count} 张图片移到系统回收站，确定吗？回收站中的文件仍可恢复。`,
     exactGroup: (count, bytes) => `完全相同 × ${count} · 可省 ${bytes}`,
     similarGroup: (count) => `视觉相似 × ${count}`,
     duplicatesSelectGroup: '选择本组',
@@ -223,6 +226,9 @@ export const messages = {
     confirmKeepBestBatch: (count) =>
       `Hide ${count} duplicate images, keeping one per group? You can undo with Restore hidden.`,
     duplicatesKeptOne: (count) => `Hid ${count} images, one kept per group`,
+    duplicatesKeepBestTrashAll: (count) => `Keep one per group & trash the rest (${count} groups)`,
+    confirmKeepBestTrashBatch: (count) =>
+      `Keep one per group and move the other ${count} images to the system trash? Files in the trash can still be restored.`,
     exactGroup: (count, bytes) => `Identical × ${count} · ${bytes} reclaimable`,
     similarGroup: (count) => `Visually similar × ${count}`,
     duplicatesSelectGroup: 'Select group',

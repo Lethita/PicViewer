@@ -627,6 +627,11 @@ export async function runSmoke(page, { log = console.log } = {}) {
   assert.equal(levelChips.length, 5, 'duplicate results are grouped into similarity levels');
   assert.match(levelChips[0], /^全部 \d+$/);
   assert.match(levelChips[1], /^完全相同 \d+$/);
+  assert.equal(
+    await page.locator('#duplicatesKeepBestTrashButton').isVisible(),
+    false,
+    'the browser build cannot move files to the trash',
+  );
   const similarLevelLabel = await page.evaluate(() => {
     const chip = [...document.querySelectorAll('.duplicates-level-chip')].find((button) => {
       const text = button.textContent || '';
