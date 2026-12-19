@@ -260,9 +260,12 @@ export async function runSmoke(page, { log = console.log } = {}) {
   assert.equal(await page.locator('#zoomIn').isDisabled(), true, 'zoom does not apply to videos');
   assert.match(await page.locator('#lightboxVideo').getAttribute('src'), /^blob:/);
 
-  await page.locator('#lightboxVideo').evaluate((node) => node.pause());
+  await page.locator('#lightboxVideo').evaluate((node) => {
+    node.pause();
+    node.currentTime = 0;
+  });
   await page.keyboard.press(' ');
-  await page.waitForTimeout(400);
+  await page.waitForTimeout(200);
   const played = await page.locator('#lightboxVideo').evaluate((node) => ({ paused: node.paused, time: node.currentTime }));
   assert.equal(played.paused, false, 'space starts playback');
   assert.ok(played.time > 0, 'playback advances');
@@ -426,8 +429,39 @@ export async function runSmoke(page, { log = console.log } = {}) {
   assert.equal(await page.locator('#slideshowButton').evaluate((node) => node.classList.contains('active')), false);
 
   // ------------------------------------------- duplicates: all galleries --
-  step('duplicates: the scan covers every gallery and compares groups');
+  step('duplicates: the same physical folder linked twice is not reported as a duplicate');
   await addCrossGallerySource(page, { galleryId: 'other-gallery', name: 'Other' });
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('.photo-card.is-loaded', { timeout: 30000 });
+  await page.locator('#duplicatesButton').click();
+  await page.waitForSelector('#duplicatesDialog[open]');
+  await page.locator('#duplicatesScanButton').click();
+  await page.waitForFunction(() => !document.querySelector('#duplicatesScanButton').disabled, null, {
+    timeout: 60000,
+  });
+  await page.waitForTimeout(300);
+
+  const sameFolderGroup = page
+    .locator('.duplicate-group')
+    .filter({ has: page.locator('.duplicate-group-head', { hasText: '完全相同' }) })
+    .filter({ hasText: 'dup-a.jpg' });
+  assert.equal(await sameFolderGroup.count(), 1);
+  assert.equal(
+    await sameFolderGroup.locator('.duplicate-row').count(),
+    2,
+    'the same physical folder linked to two galleries must not report each file as its own duplicate',
+  );
+  assert.equal(
+    await sameFolderGroup.locator('.duplicate-row', { hasText: 'Other' }).count(),
+    0,
+    'the duplicate gallery source is skipped',
+  );
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+
+  step('duplicates: the scan covers every gallery and compares groups');
+  await addDuplicateImages(page, { folderName: 'other-copy' });
+  await addCrossGallerySource(page, { galleryId: 'other-gallery', name: 'Other', folderName: 'other-copy' });
   await page.reload({ waitUntil: 'load' });
   await page.waitForSelector('.photo-card.is-loaded', { timeout: 30000 });
   await page.locator('#duplicatesButton').click();
@@ -446,7 +480,7 @@ export async function runSmoke(page, { log = console.log } = {}) {
   assert.equal(
     await crossGroup.locator('.duplicate-row').count(),
     4,
-    'the same pair in two galleries forms one group of four',
+    'copies in two different physical galleries form one group of four',
   );
   assert.ok(
     (await crossGroup.locator('.duplicate-row', { hasText: 'Other' }).count()) >= 2,
@@ -474,4 +508,21 @@ export async function runSmoke(page, { log = console.log } = {}) {
   await page.keyboard.press('Escape');
   await page.waitForTimeout(200);
   await page.keyboard.press('Escape');
+
+  step('duplicates: row keep-only hides every other copy in the group');
+  await page.locator('#duplicatesButton').click();
+  await page.waitForSelector('#duplicatesDialog[open]');
+  const keepGroup = page
+    .locator('.duplicate-group')
+    .filter({ has: page.locator('.duplicate-group-head', { hasText: '完全相同' }) })
+    .filter({ hasText: 'dup-a.jpg' });
+  const keepRowsBefore = await keepGroup.locator('.duplicate-row').count();
+  await keepGroup.locator('.duplicate-row').first().locator('.duplicate-keep').click();
+  await page.waitForTimeout(400);
+  assert.equal(
+    await keepGroup.locator('.duplicate-row.is-hidden').count(),
+    keepRowsBefore - 1,
+    'the keep button should hide every other member of the group',
+  );
+  assert.equal(await page.locator('#duplicatesRestoreButton').isVisible(), true);
 }

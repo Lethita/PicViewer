@@ -43,6 +43,31 @@ export async function installNativeMock(page) {
       return file;
     }
 
+    // A reload renders from the cached index without calling scan_folder, so
+    // the in-memory `files` map would otherwise be empty and convertFileSrc()
+    // would hand out a `pending:` URL that the browser cannot load. Preload
+    // the OPFS tree once per document so asset URLs resolve immediately.
+    const preloadFiles = (async () => {
+      try {
+        const walk = async (directory, prefix) => {
+          for await (const [name, entry] of directory.entries()) {
+            if (entry.kind === 'directory') {
+              await walk(entry, `${prefix}${name}/`);
+              continue;
+            }
+            try {
+              files.set(`/mock/${prefix}${name}`, await entry.getFile());
+            } catch {
+              /* best effort */
+            }
+          }
+        };
+        await walk(await opfsRoot(), '');
+      } catch {
+        /* best effort */
+      }
+    })();
+
     const invoke = async (command, args = {}) => {
       calls.push({ command, args });
       switch (command) {
@@ -239,6 +264,7 @@ export async function installNativeMock(page) {
     // Resolve convertFileSrc() lazily: the app only reads it after a scan, and
     // scanning is what registers the files.
     window.__resolveAssetUrls = async () => {
+      await preloadFiles;
       for (const [path, value] of [...blobUrls]) {
         if (!value.startsWith('pending:')) continue;
         const file = await fileFor(path);
@@ -404,6 +430,39 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   assert.ok(after > before, 'a watcher event must trigger a rescan');
   log('  gallery picked up the new file without a manual refresh');
 
+  step('native: editing a file in place refreshes its metadata and thumbnail');
+  const photoSrcBefore = await page.locator('.photo-card[aria-label="photo-1.jpg"] img').getAttribute('src');
+  await page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    const folder = await root.getDirectoryHandle('travel');
+    const canvas = document.createElement('canvas');
+    canvas.width = 500;
+    canvas.height = 500;
+    const context = canvas.getContext('2d');
+    context.fillStyle = '#cc3333';
+    context.fillRect(0, 0, 500, 500);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.8));
+    const handle = await folder.getFileHandle('photo-1.jpg');
+    const writable = await handle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+    await window.__emitFolderChanged('/mock/travel');
+  });
+  await page.waitForFunction(
+    (beforeSrc) => {
+      const card = document.querySelector('.photo-card[aria-label="photo-1.jpg"]');
+      const image = card?.querySelector('img');
+      return Boolean(
+        image &&
+          image.getAttribute('src') &&
+          image.getAttribute('src') !== beforeSrc &&
+          image.naturalWidth === 500,
+      );
+    },
+    photoSrcBefore,
+    { timeout: 15000 },
+  );
+
   step('native: video folder (inline <video> cover without ffmpeg, playback through the asset URL)');
   await addTestVideo(page, { folderName: 'clips', name: 'clip.webm' });
   await page.evaluate(async () => {
@@ -547,6 +606,33 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   await page.waitForFunction(() => document.querySelectorAll('#compareBody .compare-pane').length === 2);
   assert.match(await page.locator('#compareVerdict').textContent(), /内容完全一致/);
 
+  step('native: compare view zooms, drags and resets every pane together');
+  const zoomLevel = page.locator('#compareZoomLevel');
+  assert.equal(await zoomLevel.textContent(), '100%');
+  for (let index = 0; index < 4; index += 1) await page.locator('#compareZoomIn').click();
+  assert.equal(await zoomLevel.textContent(), '300%');
+  assert.equal(
+    await page.locator('#compareDialog').evaluate((node) => node.style.getPropertyValue('--zoom')),
+    '3',
+  );
+  const mediaBox = await page.locator('.compare-pane .compare-media').first().boundingBox();
+  await page.mouse.move(mediaBox.x + mediaBox.width / 2, mediaBox.y + mediaBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(mediaBox.x + mediaBox.width / 2 - 70, mediaBox.y + mediaBox.height / 2 - 40, { steps: 5 });
+  await page.mouse.up();
+  const comparePan = await page.locator('#compareDialog').evaluate((node) => ({
+    x: node.style.getPropertyValue('--pan-x'),
+    y: node.style.getPropertyValue('--pan-y'),
+  }));
+  assert.notEqual(comparePan.x, '0px', 'dragging at 300% should pan the shared compare view');
+  assert.notEqual(comparePan.y, '0px', 'the same drag should pan vertically too');
+  await page.keyboard.press('0');
+  assert.equal(await zoomLevel.textContent(), '100%');
+  assert.equal(
+    await page.locator('#compareDialog').evaluate((node) => node.style.getPropertyValue('--pan-x')),
+    '0px',
+  );
+
   const firstPane = page.locator('.compare-pane').first();
   await firstPane.locator('.text-button', { hasText: '只保留这张' }).click();
   await page.waitForTimeout(300);
@@ -579,9 +665,12 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   await page.keyboard.press('Escape');
   await page.waitForTimeout(200);
 
-  step('native: slideshow uses window fullscreen and restores it on close');
+  step('native: slideshow keeps advancing through images and restores fullscreen on close');
+  await page.selectOption('#kindFilter', 'image');
+  await page.waitForTimeout(400);
   await page.locator('.photo-card').first().click();
   await page.waitForSelector('#lightbox[open]');
+  const slideshowCaption = await page.locator('#lightboxCaption').textContent();
   await page.locator('#slideshowButton').click();
   await page.waitForFunction(
     () => window.__mockCalls.some((call) => call.command === 'window_set_fullscreen' && call.args.value === true),
@@ -589,6 +678,23 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
     { timeout: 5000 },
   );
   assert.equal(await page.locator('#slideshowButton').evaluate((node) => node.classList.contains('active')), true);
+  await page.waitForFunction(
+    (previous) => {
+      const caption = document.querySelector('#lightboxCaption')?.textContent;
+      return Boolean(caption && caption !== previous);
+    },
+    slideshowCaption,
+    { timeout: 15000 },
+  );
+  const secondSlideshowCaption = await page.locator('#lightboxCaption').textContent();
+  await page.waitForFunction(
+    (previous) => {
+      const caption = document.querySelector('#lightboxCaption')?.textContent;
+      return Boolean(caption && caption !== previous);
+    },
+    secondSlideshowCaption,
+    { timeout: 15000 },
+  );
   await page.keyboard.press('Escape');
   await page.waitForFunction(
     () => window.__mockCalls.some((call) => call.command === 'window_set_fullscreen' && call.args.value === false),

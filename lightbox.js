@@ -95,6 +95,7 @@ export async function openLightbox(index) {
     // no second in-memory copy of a potentially huge photo.
     elements.lightboxImage.src = native.fileUrl(image.absolutePath);
     applyZoom();
+    scheduleSlideshow();
     return;
   }
 

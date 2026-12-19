@@ -79,11 +79,16 @@ export function thumbKeyFor(cacheKey, width) {
   return `${cacheKey}@${width}`;
 }
 
-/** Comparison used to decide whether a rescan changed the gallery. */
+/**
+ * Comparison used to decide whether a rescan changed the gallery. A file edited
+ * in place keeps its key but gets a new cacheKey (size / lastModified), so both
+ * have to match. Missing cacheKeys fall back to the key.
+ */
 export function sameImageSet(left, right) {
   if (left.length !== right.length) return false;
-  const keys = new Set(left.map((image) => image.key));
-  return right.every((image) => keys.has(image.key));
+  const identity = (image) => JSON.stringify([image.key, image.cacheKey ?? image.key]);
+  const identities = new Set(left.map(identity));
+  return right.every((image) => identities.has(identity(image)));
 }
 
 /**
@@ -204,17 +209,26 @@ export function isFlatGrid(grid, spreadThreshold = 6) {
 /**
  * Clusters perceptually similar images using dHash.
  *
- * Each hash is indexed in four 16-bit bands: two hashes within `maxDistance`
- * (<= 6 bits) must agree exactly on at least one band, so only bucket
- * neighbours are compared instead of all pairs.
+ * Each hash is indexed in sixteen 4-bit nibble bands: two hashes within
+ * `maxDistance` (< 16 bits) can differ in at most `maxDistance` nibbles, so at
+ * least one of the 16 nibbles must be identical (pigeonhole principle). Only
+ * bucket neighbours are compared instead of all pairs. At `maxDistance >= 16`
+ * no nibble is guaranteed to match, so everything shares one bucket and all
+ * pairs are compared.
  * @param {Array<{key:string,dhash:string,width:number,height:number,size:number,flat?:boolean}>} items
  */
 export function groupSimilarImages(items, { maxDistance = 6, maxAspectDelta = 0.06, maxSizeRatio = 4 } = {}) {
   const usable = items.filter((item) => item.dhash && !item.flat && item.width > 0 && item.height > 0 && item.size > 0);
   const buckets = new Map();
   usable.forEach((item, index) => {
-    for (let band = 0; band < 4; band += 1) {
-      const key = `${band}:${item.dhash.slice(band * 4, band * 4 + 4)}`;
+    if (maxDistance >= 16) {
+      const list = buckets.get('all');
+      if (list) list.push(index);
+      else buckets.set('all', [index]);
+      return;
+    }
+    for (let band = 0; band < 16; band += 1) {
+      const key = `${band}:${item.dhash[band] ?? ''}`;
       const list = buckets.get(key);
       if (list) list.push(index);
       else buckets.set(key, [index]);
@@ -272,7 +286,7 @@ export function groupSimilarImages(items, { maxDistance = 6, maxAspectDelta = 0.
 
 /**
  * Filters gallery images for the toolbar state.
- * @param {Array<{key:string,name:string,relativePath?:string,kind?:string,directoryId?:string}>} images
+ * @param {Array<{key:string,name:string,relativePath?:string,searchText?:string,kind?:string,directoryId?:string}>} images
  * @param {{query?:string,kind?:string,directoryId?:string,favoritesOnly?:boolean,unseenOnly?:boolean}} view
  * @param {{favorites?:Set<string>,seen?:Set<string>}} sets
  */
@@ -284,11 +298,25 @@ export function filterImages(images, view, { favorites, seen } = {}) {
     if (view.favoritesOnly && !(favorites && favorites.has(image.key))) return false;
     if (view.unseenOnly && seen && seen.has(image.key)) return false;
     if (needle) {
-      const haystack = `${image.name}\n${image.relativePath || ''}`.toLowerCase();
+      // media.js precomputes the lowercase search string; older images fall back
+      // to building it on demand.
+      const haystack = image.searchText ?? `${image.name}\n${image.relativePath || ''}`.toLowerCase();
       if (!haystack.includes(needle)) return false;
     }
     return true;
   });
+}
+
+const collators = new Map();
+
+/** Caches one Intl.Collator per locale so sorts do not rebuild it per comparison. */
+function collatorFor(locale) {
+  let collator = collators.get(locale);
+  if (!collator) {
+    collator = new Intl.Collator(locale);
+    collators.set(locale, collator);
+  }
+  return collator;
 }
 
 /** Orders a filtered list for the selected mode (`random` is the default). */
@@ -297,13 +325,16 @@ export function sortImages(images, mode, { random = Math.random, locale = 'en', 
   switch (mode) {
     case 'newest':
       return list.sort((left, right) => (right.lastModified || 0) - (left.lastModified || 0));
-    case 'name':
-      return list.sort((left, right) => left.name.localeCompare(right.name, locale));
+    case 'name': {
+      const compare = collatorFor(locale).compare;
+      return list.sort((left, right) => compare(left.name, right.name));
+    }
     case 'favorited': {
       const order = favoritesOrder || new Map();
+      const compare = collatorFor(locale).compare;
       return list.sort(
         (left, right) =>
-          (order.get(right.key) || 0) - (order.get(left.key) || 0) || left.name.localeCompare(right.name, locale),
+          (order.get(right.key) || 0) - (order.get(left.key) || 0) || compare(left.name, right.name),
       );
     }
     default:

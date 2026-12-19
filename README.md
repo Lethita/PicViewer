@@ -35,7 +35,7 @@ If PicViewer is already running on the default port, the launcher opens the exis
 - Videos play in the lightbox with native controls (Space toggles playback); grid cards show a poster frame and duration. The browser build draws the poster with canvas; the desktop build asks `ffmpeg` when it is on PATH. When no poster can be produced, the card falls back to an inline muted `<video>` element showing the video's own first frame, and only shows a placeholder when the codec is unsupported
 - Randomized masonry layout with incremental loading
 - Full-size preview, zoom with drag-to-pan, fullscreen mode, and keyboard navigation
-- Find duplicates across **all galleries**: byte-identical copies (size + edge SHA-256, then full SHA-256) and visually similar pictures (64-bit dHash); compare them side by side and hide, keep only one, move to the system trash (desktop) or reveal in the file manager
+- Find duplicates across **all galleries**: byte-identical copies (size + edge SHA-256, then full SHA-256) and visually similar pictures (64-bit dHash); compare them side by side with synchronized zoom/pan and 1:1 view for large images, then hide, keep only one, move to the system trash (desktop) or reveal in the file manager
 - Remember folder handles and thumbnails with IndexedDB, plus a sharded folder index so the next start renders almost instantly instead of rescanning everything
 - Thumbnails are generated off-thread (Rust on desktop, a Web Worker in the browser), sized to the actual column width, and kept within a byte budget
 - Chinese and English interface
@@ -59,13 +59,13 @@ Build the installers with `pnpm build` (the bundle targets are platform specific
 | `pnpm dev` | Run the Tauri desktop app |
 | `pnpm build` | Build desktop installers |
 
-For UI iteration the browser path is the fastest loop: run `pnpm start` and reload the page after editing `app.js` / `styles.css`.
-| `pnpm build` | Build desktop installers |
 | `pnpm check` | Syntax check + frontend bundle |
 | `pnpm test` | Unit tests (pure helpers + i18n consistency) |
 | `pnpm test:e2e` | Browser end-to-end suite (Playwright, real IndexedDB + OPFS) |
 | `pnpm capture:screenshot` | Regenerate `docs/screenshot.png` |
 | `pnpm icons` | Regenerate the app icon set from `icons/app-icon-1024.png` |
+
+For UI iteration the browser path is the fastest loop: run `pnpm start` and reload the page after editing `app.js` / `styles.css`.
 
 Rust tests and lints:
 

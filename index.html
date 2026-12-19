@@ -117,9 +117,19 @@
       </div>
     </dialog>
 
-    <dialog id="compareDialog" class="dialog dialog-wide">
+    <dialog id="compareDialog" class="dialog dialog-wide dialog-compare">
       <div class="dialog-head"><div><p class="eyebrow" data-i18n="duplicates">重复图片</p><h2 data-i18n="compareTitle">对比</h2></div><button class="close-button" type="button" data-close="compareDialog" data-i18n-aria="close" aria-label="关闭">×</button></div>
       <p id="compareVerdict" class="duplicates-status"></p>
+      <div id="compareTools" class="compare-tools" role="toolbar" data-i18n-aria="compareTitle" aria-label="对比">
+        <button id="compareZoomOut" class="compare-tool" type="button" data-i18n-aria="zoomOut" data-i18n-title="zoomOut" aria-label="缩小" title="缩小">−</button>
+        <span id="compareZoomLevel" class="compare-zoom-level" aria-live="polite">100%</span>
+        <button id="compareZoomIn" class="compare-tool" type="button" data-i18n-aria="zoomIn" data-i18n-title="zoomIn" aria-label="放大" title="放大">＋</button>
+        <span class="compare-tool-sep" aria-hidden="true"></span>
+        <button id="compareFit" class="compare-tool compare-tool-text" type="button" data-i18n="compareFit" data-i18n-aria="compareFit" data-i18n-title="compareFit" aria-label="适应" title="适应">适应</button>
+        <button id="compareActual" class="compare-tool compare-tool-text" type="button" data-i18n-aria="compareActualSize" data-i18n-title="compareActualSize" aria-label="原始大小（1:1）" title="原始大小（1:1）">1:1</button>
+        <button id="compareExpand" class="compare-tool" type="button" data-i18n-aria="compareExpand" data-i18n-title="compareExpand" aria-label="展开对比窗口" title="展开对比窗口" aria-pressed="false">⛶</button>
+        <span class="compare-hint" data-i18n="compareHint">滚轮缩放 · 放大后拖动平移 · 双击切换 1:1 · 键盘 + − 0</span>
+      </div>
       <div id="compareBody" class="compare-body"></div>
     </dialog>
 

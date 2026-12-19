@@ -276,8 +276,46 @@ export async function clearSeen() {
 /** In-memory estimate of the thumbnail cache, refreshed by every trim pass. */
 export const thumbnailStats = { bytes: 0, count: 0 };
 
+// Trims go back to this fraction of both hard limits, leaving headroom so a
+// handful of writes after a trim does not immediately trigger another full
+// cursor scan (which is what made the old immediate-trim-on-every-write path
+// scan the entire store over and over during a large import).
+export const THUMBNAIL_TRIM_TARGET_RATIO = 0.85;
+
+const THUMBNAIL_TRIM_DELAY_MS = 1500;
+
+let thumbnailTrimTimer = null;
+
+let thumbnailTrimPending = false;
+
+let thumbnailTrimPromise = null;
+
+// Writes that landed after the running pass read its LRU snapshot. They are
+// added back to that pass's totals so it cannot undercount the cache; a rerun
+// (or the next audit) then recounts the store exactly.
+let thumbnailTrimWrites = { bytes: 0, count: 0 };
+
 export function getThumbnail(thumbKey) {
   return dbGet('thumbnails', thumbKey).catch(() => null);
+}
+
+/**
+ * Requests a trim without making the caller wait. A burst of writes shares one
+ * timer; the timer is not reset by later writes, so a steady stream of cache
+ * writes cannot postpone trimming forever. If a pass is already running, the
+ * request is remembered and the pass goes around once more after it finishes
+ * (the old code dropped it, leaving the cache over budget until a later write).
+ */
+export function scheduleThumbnailTrim() {
+  if (thumbnailTrimRunning) {
+    thumbnailTrimPending = true;
+    return;
+  }
+  if (thumbnailTrimTimer !== null) return;
+  thumbnailTrimTimer = setTimeout(() => {
+    thumbnailTrimTimer = null;
+    trimThumbnailCache().catch(() => {});
+  }, THUMBNAIL_TRIM_DELAY_MS);
 }
 
 export async function putThumbnail(thumbKey, thumbnail, width) {
@@ -288,13 +326,95 @@ export async function putThumbnail(thumbKey, thumbnail, width) {
       { blob: thumbnail.blob, width: thumbnail.width, height: thumbnail.height, tier: width, bytes, usedAt: Date.now() },
       thumbKey,
     );
+    // These are estimates: overwriting an existing thumbKey adds its bytes and
+    // count again, because learning the old value would need an extra read per
+    // write. The next trim pass recounts the whole store, which corrects both
+    // the overwrite overcount and anything else the estimate got wrong.
     thumbnailStats.bytes += bytes;
     thumbnailStats.count += 1;
+    if (thumbnailTrimRunning) {
+      thumbnailTrimWrites.bytes += bytes;
+      thumbnailTrimWrites.count += 1;
+    }
     if (thumbnailStats.bytes > THUMBNAIL_BYTES_LIMIT || thumbnailStats.count > THUMBNAIL_COUNT_LIMIT) {
-      trimThumbnailCache();
+      scheduleThumbnailTrim();
     }
   } catch {
     /* cache writes are best effort */
+  }
+}
+
+/** One full LRU scan and eviction pass; runThumbnailTrimLoop serializes these. */
+async function trimThumbnailCacheOnce() {
+  const db = await openDb();
+  const records = await new Promise((resolve, reject) => {
+    const tx = db.transaction('thumbnails', 'readonly');
+    const found = [];
+    const request = tx.objectStore('thumbnails').index('usedAt').openCursor();
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) return;
+      found.push({ key: cursor.primaryKey, bytes: cursor.value?.bytes ?? cursor.value?.blob?.size ?? 0 });
+      cursor.continue();
+    };
+    tx.oncomplete = () => resolve(found);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('thumbnail audit aborted'));
+  });
+
+  let bytes = 0;
+  for (const record of records) bytes += record.bytes;
+  const overBudget = bytes > THUMBNAIL_BYTES_LIMIT || records.length > THUMBNAIL_COUNT_LIMIT;
+  // Evict only when a hard limit is actually exceeded, and then target 85% of
+  // both budgets. Evicting just down to the limit would mean the very next few
+  // writes trigger another full-table scan, which is the thrash we want to
+  // avoid; the headroom absorbs writes until the cache genuinely grows again.
+  const { doomed, bytes: keptBytes, count: keptCount } = overBudget
+    ? planThumbnailEvictions(records, {
+        bytesLimit: Math.floor(THUMBNAIL_BYTES_LIMIT * THUMBNAIL_TRIM_TARGET_RATIO),
+        countLimit: Math.floor(THUMBNAIL_COUNT_LIMIT * THUMBNAIL_TRIM_TARGET_RATIO),
+      })
+    : { doomed: [], bytes, count: records.length };
+
+  if (doomed.length) {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('thumbnails', 'readwrite');
+      const store = tx.objectStore('thumbnails');
+      doomed.forEach((key) => store.delete(key));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('thumbnail trim aborted'));
+    });
+  }
+
+  thumbnailStats.bytes = keptBytes + thumbnailTrimWrites.bytes;
+  thumbnailStats.count = keptCount + thumbnailTrimWrites.count;
+  thumbnailTrimWrites = { bytes: 0, count: 0 };
+}
+
+async function runThumbnailTrimLoop() {
+  thumbnailTrimRunning = true;
+  try {
+    do {
+      thumbnailTrimPending = false;
+      let passSucceeded = false;
+      try {
+        await trimThumbnailCacheOnce();
+        passSucceeded = true;
+      } catch {
+        // Keep the old estimate; the next pass recounts the store. Drop the
+        // write journal because the next snapshot already includes those writes.
+        thumbnailTrimWrites = { bytes: 0, count: 0 };
+      }
+      // Writes that landed mid-pass were not in its snapshot. If adding them
+      // puts the estimate over budget again, rerun now that they are stored.
+      if (passSucceeded && (thumbnailStats.bytes > THUMBNAIL_BYTES_LIMIT || thumbnailStats.count > THUMBNAIL_COUNT_LIMIT)) {
+        thumbnailTrimPending = true;
+      }
+    } while (thumbnailTrimPending);
+  } finally {
+    thumbnailTrimRunning = false;
+    thumbnailTrimWrites = { bytes: 0, count: 0 };
   }
 }
 
@@ -302,49 +422,38 @@ export async function putThumbnail(thumbKey, thumbnail, width) {
  * Evicts least-recently-used thumbnails until the cache fits both a byte and a
  * record budget. A byte budget keeps the cache useful for mixed galleries
  * (a few hundred 720px photos already cost tens of megabytes).
+ *
+ * Keeps an awaitable contract (the startup audit calls this directly) and is
+ * single-flight: a call made while a pass is running makes that pass go around
+ * again, so the caller only resolves once writes from the meantime are covered.
  */
 export async function trimThumbnailCache() {
-  if (thumbnailTrimRunning) return;
-  thumbnailTrimRunning = true;
-  try {
-    const db = await openDb();
-    const records = await new Promise((resolve, reject) => {
-      const tx = db.transaction('thumbnails', 'readonly');
-      const found = [];
-      const request = tx.objectStore('thumbnails').index('usedAt').openCursor();
-      request.onsuccess = () => {
-        const cursor = request.result;
-        if (!cursor) return;
-        found.push({ key: cursor.primaryKey, bytes: cursor.value?.bytes ?? cursor.value?.blob?.size ?? 0 });
-        cursor.continue();
-      };
-      tx.oncomplete = () => resolve(found);
-      tx.onerror = () => reject(tx.error);
-    });
-
-    let bytes = 0;
-    for (const record of records) bytes += record.bytes;
-    const { doomed, bytes: keptBytes, count: keptCount } = planThumbnailEvictions(records, {
-      bytesLimit: THUMBNAIL_BYTES_LIMIT,
-      countLimit: THUMBNAIL_COUNT_LIMIT,
-    });
-
-    if (doomed.length) {
-      await new Promise((resolve, reject) => {
-        const tx = db.transaction('thumbnails', 'readwrite');
-        const store = tx.objectStore('thumbnails');
-        doomed.forEach((key) => store.delete(key));
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
-      });
+  if (thumbnailTrimTimer !== null) {
+    // An explicit trim supersedes a scheduled one that has not fired yet.
+    clearTimeout(thumbnailTrimTimer);
+    thumbnailTrimTimer = null;
+  }
+  // Normally a running pass owns thumbnailTrimPromise. The owner clears the
+  // slot right after the loop finishes; if we happen to arrive in that tiny
+  // window, wait for the finished pass and then start a fresh one below.
+  while (thumbnailTrimPromise) {
+    if (thumbnailTrimRunning) {
+      thumbnailTrimPending = true;
+      return thumbnailTrimPromise;
     }
-
-    thumbnailStats.bytes = keptBytes;
-    thumbnailStats.count = keptCount;
-  } catch {
-    /* trimming is best effort */
+    const finished = thumbnailTrimPromise;
+    try {
+      await finished;
+    } catch {
+      /* start a clean pass below */
+    }
+  }
+  const run = runThumbnailTrimLoop();
+  thumbnailTrimPromise = run;
+  try {
+    await run;
   } finally {
-    thumbnailTrimRunning = false;
+    if (thumbnailTrimPromise === run) thumbnailTrimPromise = null;
   }
 }
 
@@ -429,22 +538,95 @@ export async function removeCachedIndex(directoryId) {
   try {
     const db = await openDb();
     await new Promise((resolve, reject) => {
-      const tx = db.transaction(['index', 'thumbnails'], 'readwrite');
+      const tx = db.transaction(['index', 'thumbnails', 'fingerprints', 'seen'], 'readwrite');
       const index = tx.objectStore('index');
       index.delete(indexRange(directoryId));
       index.delete(indexMetaKey(directoryId));
       index.delete(directoryId);
-      // Thumbnail keys are `${directoryId}:<path>:<size>:<mtime>@<tier>` and a
-      // directory id never contains ":", so a prefix range is exact.
-      tx.objectStore('thumbnails').delete(IDBKeyRange.bound(`${directoryId}:`, `${directoryId};`));
+      // Thumbnail keys are `${directoryId}:<path>:<size>:<mtime>@<tier>`,
+      // fingerprint keys are the cache key and seen keys are `<dir>:<path>`;
+      // they all share the `${directoryId}:` prefix. A directory id never
+      // contains ":", so the range is exact.
+      const prefix = IDBKeyRange.bound(`${directoryId}:`, `${directoryId};`);
+      tx.objectStore('thumbnails').delete(prefix);
+      tx.objectStore('fingerprints').delete(prefix);
+      tx.objectStore('seen').delete(prefix);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
   } catch {
     /* best effort */
   }
+  // Keep the in-memory sets in sync with what was just removed from storage.
+  const prefix = `${directoryId}:`;
+  for (const key of [...state.seen]) {
+    if (key.startsWith(prefix)) state.seen.delete(key);
+  }
+  for (const key of [...pendingSeen]) {
+    if (key.startsWith(prefix)) pendingSeen.delete(key);
+  }
+  let hiddenChanged = false;
+  for (const key of [...state.hidden]) {
+    if (!key.startsWith(prefix)) continue;
+    state.hidden.delete(key);
+    hiddenChanged = true;
+  }
+  if (hiddenChanged) {
+    try {
+      localStorage.setItem('hiddenKeys', JSON.stringify([...state.hidden]));
+    } catch {
+      /* localStorage is best effort */
+    }
+  }
   dropObjectUrlsFor(directoryId);
   // The byte estimate is now too high; the next trim pass recomputes it.
+}
+
+/**
+ * Drops stored fingerprints below `directoryIds` that do not belong to a
+ * current file (`validCacheKeys`). Runs in a single readwrite transaction;
+ * records of directories not listed (e.g. disabled folders) are untouched.
+ * Fingerprints are only a cache, so failures are swallowed.
+ * @param {Iterable<string>} directoryIds
+ * @param {Iterable<string> | Set<string>} validCacheKeys cache keys to keep
+ * @returns {Promise<number>} how many records were removed
+ */
+export async function pruneFingerprints(directoryIds, validCacheKeys) {
+  const ids = [...new Set(directoryIds || [])].filter(Boolean);
+  // Without an explicit keep-set, do nothing rather than wipe whole folders.
+  if (!ids.length || validCacheKeys == null) return 0;
+  const valid = validCacheKeys instanceof Set ? validCacheKeys : new Set(validCacheKeys);
+  let removed = 0;
+  try {
+    const db = await openDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('fingerprints', 'readwrite');
+      const store = tx.objectStore('fingerprints');
+      const stale = [];
+      let pending = ids.length;
+      for (const directoryId of ids) {
+        const request = store.getAllKeys(IDBKeyRange.bound(`${directoryId}:`, `${directoryId};`));
+        request.onsuccess = () => {
+          for (const key of request.result || []) {
+            if (!valid.has(key)) stale.push(key);
+          }
+          pending -= 1;
+          if (pending === 0) {
+            // Still inside the same transaction: these requests keep it alive.
+            for (const key of stale) store.delete(key);
+            removed = stale.length;
+          }
+        };
+        request.onerror = () => reject(request.error);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+    });
+  } catch {
+    /* best effort */
+  }
+  return removed;
 }
 
 /* -------------------------------------------------------------------------- */

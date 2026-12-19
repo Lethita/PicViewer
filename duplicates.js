@@ -1,8 +1,8 @@
 // Duplicate detection across galleries, compare view and file disposition.
 
 import { confirmAction, directoryMap, elements, galleryName, imageCache, objectUrlFor, objectUrls, rememberObjectUrl, state, t, toast } from './state.js';
-import { dbGet, dbPut, getThumbnail, loadSources, putThumbnail, writeCachedIndex } from './db.js';
-import { buildImages, dhashOfFile, fileFor, fullHashOfFile, makeThumbnail, quickHashOfFile } from './media.js';
+import { dbGet, dbPut, getThumbnail, loadSources, pruneFingerprints, putThumbnail, writeCachedIndex } from './db.js';
+import { buildImages, dhashOfBlob, dhashOfFile, fileFor, fullHashOfFile, makeThumbnail, quickHashOfFile } from './media.js';
 import { collectImages, readIndexedImages, refreshSources, renderShell, scanDirectory, setImages } from './gallery.js';
 import { formatBytes, groupExactDuplicates, groupSimilarImages, hammingDistanceHex, sameImageSet, sizeCollisions, thumbKeyFor } from './shared.js';
 import * as native from './native.js';
@@ -53,69 +53,171 @@ export async function mapLimit(items, limit, worker) {
   await Promise.all(runners);
 }
 
-export async function computeQuickHashes(images) {
+/** Paths per native `hash_files` IPC call: quick mode only reads the edges. */
+export const QUICK_HASH_BATCH = 128;
+
+/** Paths per native `hash_files` IPC call: full mode reads whole files. */
+export const FULL_HASH_BATCH = 24;
+
+/** Paths per native `dhash_files` IPC call after the thumbnail cache misses. */
+export const DHASH_BATCH = 24;
+
+/** Cached 320px thumbnails decoded in parallel on the JS side. */
+const THUMBNAIL_HASH_CONCURRENCY = 4;
+
+function positiveDimension(value) {
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/**
+ * Dimensions to remember for a fingerprint: the natural size already known
+ * for the image wins, otherwise the cached 320px record (which stores the
+ * natural size reported by the thumbnail generator), then the decoder's own.
+ */
+function fingerprintDimensions(image, fallback) {
+  const width = positiveDimension(image.width);
+  const height = positiveDimension(image.height);
+  if (width && height) return { width, height };
+  return { width: fallback?.width, height: fallback?.height };
+}
+
+/**
+ * Tries to derive the perceptual fingerprint from the cached 320px thumbnail
+ * so the original never has to be decoded again. Returns false when there is
+ * no usable cache entry and the caller should fall back to decoding the file.
+ */
+async function perceptualFromCachedThumb(image) {
+  const cached = await getThumbnail(thumbKeyFor(image.cacheKey, 320)).catch(() => null);
+  if (!cached?.blob) return false;
+  const result = await dhashOfBlob(cached.blob).catch(() => null);
+  if (!result) return false;
+  const hasStoredSize = positiveDimension(cached.width) && positiveDimension(cached.height);
+  rememberFingerprint(image, {
+    dhash: result.dhash,
+    ...fingerprintDimensions(image, hasStoredSize ? cached : result),
+    flat: result.flat,
+  });
+  return true;
+}
+
+export async function computeQuickHashes(images, onProgress) {
+  const total = images.length;
+  let done = 0;
+  if (!total || duplicatesState.cancelled) return;
   const nativeImages = images.filter((image) => image.absolutePath);
   const fileImages = images.filter((image) => !image.absolutePath);
-  if (nativeImages.length) {
-    const hashes = await native.hashFiles(nativeImages.map((image) => image.absolutePath), false).catch(() => []);
-    nativeImages.forEach((image, index) => {
+  // Native hashing is batched so a huge library never blocks one giant IPC
+  // call and cancellation is observed between batches.
+  for (let start = 0; start < nativeImages.length; start += QUICK_HASH_BATCH) {
+    if (duplicatesState.cancelled) return;
+    const chunk = nativeImages.slice(start, start + QUICK_HASH_BATCH);
+    const hashes = await native.hashFiles(chunk.map((image) => image.absolutePath), false).catch(() => []);
+    chunk.forEach((image, index) => {
       if (hashes[index]) rememberFingerprint(image, { quick: hashes[index] });
     });
+    done += chunk.length;
+    onProgress?.(done, total);
   }
   await mapLimit(fileImages, 4, async (image) => {
+    if (duplicatesState.cancelled) return;
     const file = await fileFor(image).catch(() => null);
-    if (!file) return;
-    const quick = await quickHashOfFile(file).catch(() => null);
-    if (quick) rememberFingerprint(image, { quick });
+    if (file) {
+      const quick = await quickHashOfFile(file).catch(() => null);
+      if (quick) rememberFingerprint(image, { quick });
+    }
+    done += 1;
+    onProgress?.(done, total);
   });
 }
 
-export async function computeFullHashes(images) {
+export async function computeFullHashes(images, onProgress) {
+  const total = images.length;
+  let done = 0;
+  if (!total || duplicatesState.cancelled) return;
   const nativeImages = images.filter((image) => image.absolutePath);
   const fileImages = images.filter((image) => !image.absolutePath);
-  if (nativeImages.length) {
-    const hashes = await native.hashFiles(nativeImages.map((image) => image.absolutePath), true).catch(() => []);
-    nativeImages.forEach((image, index) => {
+  for (let start = 0; start < nativeImages.length; start += FULL_HASH_BATCH) {
+    if (duplicatesState.cancelled) return;
+    const chunk = nativeImages.slice(start, start + FULL_HASH_BATCH);
+    const hashes = await native.hashFiles(chunk.map((image) => image.absolutePath), true).catch(() => []);
+    chunk.forEach((image, index) => {
       if (hashes[index]) rememberFingerprint(image, { full: hashes[index] });
     });
+    done += chunk.length;
+    onProgress?.(done, total);
   }
   await mapLimit(fileImages, 2, async (image) => {
+    if (duplicatesState.cancelled) return;
     const file = await fileFor(image).catch(() => null);
-    if (!file) return;
-    const full = await fullHashOfFile(file).catch(() => null);
-    if (full) rememberFingerprint(image, { full });
+    if (file) {
+      const full = await fullHashOfFile(file).catch(() => null);
+      if (full) rememberFingerprint(image, { full });
+    }
+    done += 1;
+    onProgress?.(done, total);
   });
 }
 
 export async function computePerceptualHashes(images, onProgress) {
+  const total = images.length;
+  let done = 0;
+  if (!total || duplicatesState.cancelled) return;
   const nativeImages = images.filter((image) => image.absolutePath);
   const fileImages = images.filter((image) => !image.absolutePath);
-  let done = 0;
-  const chunkSize = 24;
 
-  for (let start = 0; start < nativeImages.length; start += chunkSize) {
-    if (duplicatesState.cancelled) return;
-    const chunk = nativeImages.slice(start, start + chunkSize);
-    const results = await native.dhashFiles(chunk.map((image) => image.absolutePath)).catch(() => []);
-    results.forEach((result, index) => {
-      if (result?.hash) {
-        rememberFingerprint(chunk[index], {
-          dhash: result.hash,
-          width: result.width,
-          height: result.height,
-          flat: result.flat,
-        });
+  // Native images: reuse the cached 320px thumbnail whenever possible; only
+  // the misses need `native.dhashFiles` (batched, 12-24 paths per call).
+  const misses = [];
+  await mapLimit(
+    nativeImages.map((image, index) => ({ image, index })),
+    THUMBNAIL_HASH_CONCURRENCY,
+    async ({ image, index }) => {
+      if (duplicatesState.cancelled) return;
+      if (await perceptualFromCachedThumb(image)) {
+        done += 1;
+        onProgress?.(done);
+        return;
       }
+      misses.push({ image, index });
+    },
+  );
+  if (duplicatesState.cancelled) return;
+
+  // Keep the original order for the Rust calls (and the progress footer).
+  misses.sort((left, right) => left.index - right.index);
+  for (let start = 0; start < misses.length; start += DHASH_BATCH) {
+    if (duplicatesState.cancelled) return;
+    const chunk = misses.slice(start, start + DHASH_BATCH);
+    const results = await native.dhashFiles(chunk.map((item) => item.image.absolutePath)).catch(() => []);
+    results.forEach((result, index) => {
+      if (!result?.hash) return;
+      const { image } = chunk[index];
+      rememberFingerprint(image, {
+        dhash: result.hash,
+        ...fingerprintDimensions(image, result),
+        flat: result.flat,
+      });
     });
     done += chunk.length;
     onProgress?.(done);
   }
 
+  // Browser (File System Access) images: same cache-first strategy, falling
+  // back to decoding the original file with `dhashOfFile`.
   await mapLimit(fileImages, 2, async (image) => {
-    const file = await fileFor(image).catch(() => null);
-    if (file) {
-      const result = await dhashOfFile(file).catch(() => null);
-      if (result) rememberFingerprint(image, result);
+    if (duplicatesState.cancelled) return;
+    if (!(await perceptualFromCachedThumb(image))) {
+      const file = await fileFor(image).catch(() => null);
+      if (file) {
+        const result = await dhashOfFile(file).catch(() => null);
+        if (result) {
+          rememberFingerprint(image, {
+            dhash: result.dhash,
+            ...fingerprintDimensions(image, result),
+            flat: result.flat,
+          });
+        }
+      }
     }
     done += 1;
     onProgress?.(done);
@@ -123,23 +225,103 @@ export async function computePerceptualHashes(images, onProgress) {
 }
 
 /**
+ * Canonical key for a native path (folder or file). Windows paths are
+ * case-insensitive and accept either separator; POSIX paths only fold
+ * duplicate separators and trailing slashes. Only equal keys mean the same
+ * path — a shared prefix (e.g. `C:\Photos` vs `C:\Photos2`) never does.
+ */
+function nativePathKey(path) {
+  if (typeof path !== 'string') return '';
+  let value = path.trim();
+  if (!value) return '';
+  // Drive paths (`C:\...` / `C:/...`) and UNC paths (`\\server\share` or
+  // `//server/share`) are the Windows spellings.
+  const windows = /^[A-Za-z]:[\\/]/.test(value) || /^[\\/]{2}/.test(value);
+  if (!windows) {
+    value = value.replace(/\/+/g, '/');
+    return value.length > 1 ? value.replace(/\/+$/, '') : value;
+  }
+  // `\\?\C:\...` / `\\?\UNC\server\share` are the extended-length spellings
+  // of the same paths; drop the prefix before collapsing separators (the
+  // prefix itself contains a doubled separator).
+  if (/^[\\/]{2}\?[\\/]/.test(value)) {
+    const rest = value.slice(4);
+    value = /^unc[\\/]/i.test(rest) ? `\\\\${rest.slice(4)}` : rest;
+  }
+  value = value.replace(/[\\/]+/g, '\\').replace(/\\+$/, '');
+  if (/^[A-Za-z]:$/.test(value)) value += '\\';
+  return value.toLowerCase();
+}
+
+/** Directory ids whose images were read by the latest `collectLibraryImages`. */
+let lastCollectedDirectoryIds = [];
+
+/**
  * Images from every gallery: duplicate detection is library-wide, so a copy in
  * gallery A is still found when the same picture lives in gallery B.
  */
 export async function collectLibraryImages(onProgress) {
+  lastCollectedDirectoryIds = [];
   let sources = [];
   try {
     sources = (await loadSources()).filter((source) => source.enabled !== false);
   } catch {
     sources = [];
   }
+  // Prefer the active gallery's source when the same physical folder is linked
+  // from several galleries. The retained source's directory id is what image
+  // keys are built from, so hiding or trashing a row must match the cards the
+  // user is currently looking at (and their gallery label).
+  sources.sort((left, right) => {
+    const leftActive = left.galleryId === state.activeGallery ? 0 : 1;
+    const rightActive = right.galleryId === state.activeGallery ? 0 : 1;
+    return leftActive - rightActive;
+  });
   const galleryNames = new Map(state.galleries.map((gallery) => [gallery.id, galleryName(gallery)]));
   const collected = [];
   const seen = new Set();
+  const collectedDirectoryIds = [];
+  const seenNativePaths = new Set();
+  const seenHandles = [];
+  const seenAbsolutePaths = new Set();
   let processed = 0;
 
   for (const source of sources) {
+    if (duplicatesState.cancelled) break;
     onProgress?.(processed, sources.length);
+
+    // The same folder can be linked from several galleries; each link is its
+    // own source with its own directory id, so its cache keys would differ.
+    // Skipping the duplicate source prevents one physical file from being
+    // reported as a duplicate of itself.
+    const nativeKey = source.kind === 'path' && source.path ? nativePathKey(source.path) : '';
+    if (nativeKey) {
+      if (seenNativePaths.has(nativeKey)) {
+        processed += 1;
+        onProgress?.(processed, sources.length);
+        continue;
+      }
+      seenNativePaths.add(nativeKey);
+    } else if (source.handle) {
+      let duplicateHandle = false;
+      for (const previous of seenHandles) {
+        try {
+          if (typeof previous?.isSameEntry === 'function' && (await previous.isSameEntry(source.handle))) {
+            duplicateHandle = true;
+            break;
+          }
+        } catch {
+          /* a stale handle cannot be compared: keep the new source */
+        }
+      }
+      if (duplicateHandle) {
+        processed += 1;
+        onProgress?.(processed, sources.length);
+        continue;
+      }
+      seenHandles.push(source.handle);
+    }
+
     let images = imageCache.get(source.id);
     if (!images) {
       images = await readIndexedImages(source);
@@ -157,8 +339,16 @@ export async function collectLibraryImages(onProgress) {
       imageCache.set(source.id, images);
     }
     directoryMap.set(source.id, source);
+    collectedDirectoryIds.push(source.id);
     for (const image of images) {
       if (seen.has(image.key)) continue;
+      // Nested native sources (e.g. `C:\Photos` and `C:\Photos\Sub`) give the
+      // same file different keys; its absolute path still identifies it.
+      const absoluteKey = image.absolutePath ? nativePathKey(image.absolutePath) : '';
+      if (absoluteKey) {
+        if (seenAbsolutePaths.has(absoluteKey)) continue;
+        seenAbsolutePaths.add(absoluteKey);
+      }
       seen.add(image.key);
       collected.push({
         ...image,
@@ -169,6 +359,7 @@ export async function collectLibraryImages(onProgress) {
     processed += 1;
     onProgress?.(processed, sources.length);
   }
+  lastCollectedDirectoryIds = collectedDirectoryIds;
   return collected;
 }
 
@@ -208,6 +399,8 @@ export function keepOnly(image, group) {
     group.filter((other) => other.key !== image.key),
     true,
   );
+  // Keeping an image should leave it visible even if it was hidden before.
+  setHidden([image], false);
   duplicatesState.selected.clear();
   renderDuplicatesDialog();
   if (elements.compareDialog.open) renderCompare();
@@ -216,8 +409,15 @@ export function keepOnly(image, group) {
 export function selectedImages() {
   const wanted = duplicatesState.selected;
   const found = [];
+  const seen = new Set();
   for (const group of [...duplicatesState.exactGroups, ...duplicatesState.similarGroups]) {
-    for (const image of group) if (wanted.has(image.key)) found.push(image);
+    for (const image of group) {
+      if (!wanted.has(image.key) || seen.has(image.key)) continue;
+      // A representative of an exact group can also appear in a similar group;
+      // one image must still only count once in the selection actions.
+      seen.add(image.key);
+      found.push(image);
+    }
   }
   return found;
 }
@@ -281,6 +481,24 @@ export function restoreHidden() {
   renderDuplicatesDialog();
 }
 
+/**
+ * Drops fingerprint rows (IndexedDB and memory) that no longer match a file in
+ * the collected library. Only the directories that were actually read are
+ * considered, so disabled or unrelated folders keep their cache.
+ */
+async function pruneLibraryFingerprints(library, directoryIds) {
+  const validKeys = new Set(library.map((image) => image.cacheKey));
+  const ids = [...new Set(directoryIds?.length ? directoryIds : library.map((image) => image.directoryId))];
+  if (!ids.length) return 0;
+  const removed = await pruneFingerprints(ids, validKeys);
+  const prefixes = ids.map((id) => `${id}:`);
+  for (const cacheKey of [...fingerprintCache.keys()]) {
+    if (validKeys.has(cacheKey)) continue;
+    if (prefixes.some((prefix) => cacheKey.startsWith(prefix))) fingerprintCache.delete(cacheKey);
+  }
+  return removed;
+}
+
 export async function scanDuplicates() {
   if (duplicatesState.running) return;
   duplicatesState.running = true;
@@ -296,18 +514,29 @@ export async function scanDuplicates() {
     const library = await collectLibraryImages((done, total) => {
       setDuplicatesStatus(t('duplicatesPreparing')(done, total));
     });
+    if (duplicatesState.cancelled) return;
+
+    // Fingerprints of edited or deleted files can never be hit again: drop the
+    // stale rows for the folders that were just read (storage + memory).
+    await pruneLibraryFingerprints(library, lastCollectedDirectoryIds);
+    if (duplicatesState.cancelled) return;
+
     const images = library.filter((image) => !state.hidden.has(image.key));
 
     // --- byte-identical: only files sharing a size can be identical --------
     const candidates = sizeCollisions(images);
     const missingQuick = [];
     for (const image of candidates) {
+      if (duplicatesState.cancelled) return;
       const record = await loadFingerprint(image);
       if (!record?.quick) missingQuick.push(image);
     }
     if (missingQuick.length) {
       setDuplicatesStatus(t('duplicatesHashing')(0, missingQuick.length));
-      await computeQuickHashes(missingQuick);
+      await computeQuickHashes(missingQuick, (done, total) => {
+        setDuplicatesStatus(t('duplicatesHashing')(done, total));
+      });
+      if (duplicatesState.cancelled) return;
     }
 
     const byQuick = new Map();
@@ -322,12 +551,16 @@ export async function scanDuplicates() {
 
     const missingFull = [];
     for (const image of quickCollisions) {
+      if (duplicatesState.cancelled) return;
       const record = await loadFingerprint(image);
       if (!record?.full) missingFull.push(image);
     }
     if (missingFull.length) {
       setDuplicatesStatus(t('duplicatesHashing')(0, missingFull.length));
-      await computeFullHashes(missingFull);
+      await computeFullHashes(missingFull, (done, total) => {
+        setDuplicatesStatus(t('duplicatesHashing')(done, total));
+      });
+      if (duplicatesState.cancelled) return;
     }
 
     const exactItems = quickCollisions
@@ -339,6 +572,7 @@ export async function scanDuplicates() {
     const imageOnly = images.filter((image) => image.kind !== 'video');
     const missingDhash = [];
     for (const image of imageOnly) {
+      if (duplicatesState.cancelled) return;
       const record = await loadFingerprint(image);
       if (!record?.dhash) missingDhash.push(image);
     }
@@ -347,6 +581,7 @@ export async function scanDuplicates() {
       await computePerceptualHashes(missingDhash, (done) => {
         setDuplicatesStatus(t('duplicatesHashing')(done, missingDhash.length));
       });
+      if (duplicatesState.cancelled) return;
     }
 
     const exactKeys = new Set(exactGroups.flat().map((image) => image.key));
@@ -457,13 +692,24 @@ export function createDuplicateRow(image, group) {
   detail.textContent = `${galleryLabel}${image.path} · ${formatBytes(image.size || 0)}`;
   info.append(name, detail);
 
+  const actions = document.createElement('div');
+  actions.className = 'duplicate-actions';
+
+  const keep = document.createElement('button');
+  keep.type = 'button';
+  keep.className = 'text-button duplicate-keep';
+  keep.textContent = t('duplicatesKeepOnly');
+  keep.onclick = () => keepOnly(image, group);
+  actions.appendChild(keep);
+
   const toggle = document.createElement('button');
   toggle.type = 'button';
   toggle.className = 'text-button duplicate-toggle';
   toggle.textContent = hidden ? t('duplicatesUnhide') : t('duplicatesHide');
   toggle.onclick = () => toggleHidden(image);
+  actions.appendChild(toggle);
 
-  row.append(check, thumb, info, toggle);
+  row.append(check, thumb, info, actions);
   return row;
 }
 
@@ -548,6 +794,175 @@ export function renderDuplicatesDialog() {
 
 export const compareUrls = new Set();
 
+/** Shared zoom/pan state for every compare pane. 1 means fit the pane. */
+export const COMPARE_ZOOM_MIN = 1;
+export const COMPARE_ZOOM_MAX = 8;
+const COMPARE_ZOOM_STEP = 0.5;
+
+export let compareZoom = 1;
+export let comparePanX = 0;
+export let comparePanY = 0;
+
+let compareDrag = null;
+let compareViewKey = '';
+
+const compareZoomOutButton = document.getElementById('compareZoomOut');
+const compareZoomInButton = document.getElementById('compareZoomIn');
+const compareFitButton = document.getElementById('compareFit');
+const compareActualButton = document.getElementById('compareActual');
+const compareExpandButton = document.getElementById('compareExpand');
+const compareZoomLabel = document.getElementById('compareZoomLevel');
+
+function clampCompare(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function roundCompareZoom(value) {
+  return Math.round(value * 100) / 100;
+}
+
+function comparePercent() {
+  return Math.round(compareZoom * 100);
+}
+
+function compareKeyFor(group) {
+  return group.map((image) => image.key).join('\u0001');
+}
+
+/** Syncs the shared transform, the zoom readouts and the toolbar buttons. */
+export function applyCompareView() {
+  compareZoom = clampCompare(compareZoom, COMPARE_ZOOM_MIN, COMPARE_ZOOM_MAX);
+  const dialog = elements.compareDialog;
+  const body = elements.compareBody;
+  if (!dialog || !body) return;
+
+  if (compareZoom <= COMPARE_ZOOM_MIN) {
+    comparePanX = 0;
+    comparePanY = 0;
+  } else {
+    // One shared pan offset, so clamp to the smallest overflow every pane can
+    // cover: otherwise a narrower image would expose blank space in its box.
+    let maxX = Infinity;
+    let maxY = Infinity;
+    for (const img of body.querySelectorAll('.compare-media img')) {
+      const box = img.parentElement;
+      if (!box || !img.offsetWidth || !img.offsetHeight) continue;
+      maxX = Math.min(maxX, Math.max(0, (img.offsetWidth * compareZoom - box.clientWidth) / 2));
+      maxY = Math.min(maxY, Math.max(0, (img.offsetHeight * compareZoom - box.clientHeight) / 2));
+    }
+    if (!Number.isFinite(maxX)) maxX = 0;
+    if (!Number.isFinite(maxY)) maxY = 0;
+    comparePanX = clampCompare(comparePanX, -maxX, maxX);
+    comparePanY = clampCompare(comparePanY, -maxY, maxY);
+  }
+
+  dialog.style.setProperty('--zoom', String(compareZoom));
+  dialog.style.setProperty('--pan-x', `${comparePanX}px`);
+  dialog.style.setProperty('--pan-y', `${comparePanY}px`);
+  dialog.classList.toggle('is-zoomed', compareZoom > COMPARE_ZOOM_MIN);
+  dialog.classList.toggle('is-panning', Boolean(compareDrag));
+
+  const percent = comparePercent();
+  if (compareZoomLabel) {
+    const description = t('compareZoomPercent')(percent);
+    compareZoomLabel.textContent = `${percent}%`;
+    compareZoomLabel.title = description;
+    compareZoomLabel.setAttribute('aria-label', description);
+  }
+  for (const meta of body.querySelectorAll('.compare-meta[data-compare-info]')) {
+    meta.textContent = `${meta.dataset.compareInfo} · ${t('compareZoomPercent')(percent)}`;
+  }
+
+  if (compareZoomOutButton) compareZoomOutButton.disabled = compareZoom <= COMPARE_ZOOM_MIN;
+  if (compareZoomInButton) compareZoomInButton.disabled = compareZoom >= COMPARE_ZOOM_MAX;
+  if (compareFitButton) compareFitButton.disabled = compareZoom <= COMPARE_ZOOM_MIN;
+}
+
+export function setCompareZoom(value) {
+  if (!Number.isFinite(value)) return;
+  compareZoom = roundCompareZoom(clampCompare(value, COMPARE_ZOOM_MIN, COMPARE_ZOOM_MAX));
+  if (compareZoom <= COMPARE_ZOOM_MIN) {
+    comparePanX = 0;
+    comparePanY = 0;
+  }
+  applyCompareView();
+}
+
+export function zoomCompareBy(delta) {
+  setCompareZoom(compareZoom + delta);
+}
+
+/** Zoom that renders the image at its natural pixel size (clamped to 1–8). */
+function actualCompareZoom(img) {
+  if (!img || !img.naturalWidth || !img.offsetWidth) return null;
+  return roundCompareZoom(clampCompare(img.naturalWidth / img.offsetWidth, COMPARE_ZOOM_MIN, COMPARE_ZOOM_MAX));
+}
+
+function toggleCompareActual(img) {
+  if (compareZoom > COMPARE_ZOOM_MIN) {
+    setCompareZoom(1);
+    return;
+  }
+  const actual = actualCompareZoom(img);
+  if (actual && actual > COMPARE_ZOOM_MIN) setCompareZoom(actual);
+}
+
+function resetCompareView() {
+  compareDrag = null;
+  compareZoom = 1;
+  comparePanX = 0;
+  comparePanY = 0;
+  applyCompareView();
+}
+
+/**
+ * Best candidate to keep in a compare group: highest resolution (pixel count
+ * from the fingerprint) first, then the largest file. Ties never get a badge,
+ * so byte-identical copies of the same size are all treated equally.
+ */
+export function suggestedKeepKey(images) {
+  if (images.length < 2) return null;
+  const scored = images.map((image) => {
+    const record = fingerprintCache.get(image.cacheKey) || {};
+    const width = Number(record.width) || 0;
+    const height = Number(record.height) || 0;
+    return {
+      key: image.key,
+      pixels: width > 0 && height > 0 ? width * height : 0,
+      size: Number(image.size) || 0,
+    };
+  });
+
+  const uniqueLargest = (pool, field) => {
+    let best = null;
+    let bestValue = 0;
+    let tied = false;
+    for (const item of pool) {
+      const value = item[field];
+      if (value <= 0) continue;
+      if (value > bestValue) {
+        best = item;
+        bestValue = value;
+        tied = false;
+      } else if (value === bestValue) {
+        tied = true;
+      }
+    }
+    return best && !tied ? best.key : null;
+  };
+
+  const maxPixels = Math.max(...scored.map((item) => item.pixels));
+  if (maxPixels > 0) {
+    const sharpest = scored.filter((item) => item.pixels === maxPixels);
+    if (sharpest.length === 1) return sharpest[0].key;
+    // Same resolution (identical copies or a re-encode): fall back to file
+    // size and only badge a unique largest file.
+    return uniqueLargest(sharpest, 'size');
+  }
+  // No usable resolution in the fingerprints: file size is all we can compare.
+  return uniqueLargest(scored, 'size');
+}
+
 export function compareVerdict(images) {
   const records = images.map((image) => fingerprintCache.get(image.cacheKey) || {});
   const fulls = records.map((record) => record.full).filter(Boolean);
@@ -574,8 +989,37 @@ export async function mediaSourceUrl(image) {
   return url;
 }
 
+/** Loads the original into a pane, releasing a URL whose pane is already gone. */
+function loadCompareOriginal(img, image) {
+  mediaSourceUrl(image)
+    .then((url) => {
+      if (!url) return;
+      if (!img.isConnected) {
+        if (compareUrls.delete(url)) URL.revokeObjectURL(url);
+        return;
+      }
+      img.src = url;
+    })
+    .catch(() => {});
+}
+
+/** Small cached placeholder while the original decodes; URLs stay in compareUrls. */
+function loadCompareThumbnail(img, image) {
+  if (image.kind === 'video') return;
+  getThumbnail(thumbKeyFor(image.cacheKey, 320))
+    .then((cached) => {
+      if (!cached?.blob || !img.isConnected || img.getAttribute('src')) return;
+      const url = URL.createObjectURL(cached.blob);
+      compareUrls.add(url);
+      img.src = url;
+    })
+    .catch(() => {});
+}
+
 export function openCompare(group, primaryKey) {
   duplicatesState.compare = { group, primaryKey: primaryKey || group[0]?.key || null };
+  compareViewKey = compareKeyFor(group);
+  resetCompareView();
   if (!elements.compareDialog.open) elements.compareDialog.showModal();
   renderCompare();
 }
@@ -600,9 +1044,20 @@ export async function renderCompare() {
     return 0;
   });
 
+  // A pruned/replaced group invalidates the previous zoom, pan and drag.
+  const viewKey = compareKeyFor(ordered);
+  if (viewKey !== compareViewKey) {
+    compareViewKey = viewKey;
+    resetCompareView();
+  } else {
+    compareDrag = null;
+  }
+
   elements.compareVerdict.textContent = compareVerdict(ordered);
   clearCompareUrls();
   body.replaceChildren();
+
+  const suggestedKey = suggestedKeepKey(group);
 
   for (const image of ordered) {
     const pane = document.createElement('div');
@@ -612,25 +1067,35 @@ export async function renderCompare() {
     media.className = 'compare-media';
     const img = document.createElement('img');
     img.alt = image.name;
+    img.draggable = false;
     media.appendChild(img);
-    mediaSourceUrl(image)
-      .then((url) => {
-        if (url && img.isConnected) img.src = url;
-      })
-      .catch(() => {});
+    img.addEventListener('load', () => {
+      if (elements.compareDialog.open) applyCompareView();
+    });
+    loadCompareThumbnail(img, image);
+    loadCompareOriginal(img, image);
 
+    const heading = document.createElement('div');
+    heading.className = 'compare-heading';
     const name = document.createElement('div');
     name.className = 'compare-name';
     name.textContent = image.name;
+    heading.appendChild(name);
+    if (image.key === suggestedKey) {
+      const badge = document.createElement('span');
+      badge.className = 'compare-badge';
+      badge.textContent = t('compareSuggestedKeep');
+      badge.title = t('compareSuggestedKeepHint');
+      heading.appendChild(badge);
+    }
 
     const record = fingerprintCache.get(image.cacheKey) || {};
-    const dimensions = record.width && record.height ? `${record.width}×${record.height} · ` : '';
+    const dimensions = record.width > 0 && record.height > 0 ? `${record.width}×${record.height} · ` : '';
+    const baseMeta = `${image.galleryName ? `${image.galleryName} · ` : ''}${image.path}\n${dimensions}${formatBytes(image.size || 0)}`;
     const meta = document.createElement('div');
     meta.className = 'compare-meta';
-    meta.textContent = `${image.galleryName ? `${image.galleryName} · ` : ''}${image.path}\n${dimensions}${formatBytes(
-      image.size || 0,
-    )}`;
-    meta.style.whiteSpace = 'pre-line';
+    meta.dataset.compareInfo = baseMeta;
+    meta.textContent = `${baseMeta} · ${t('compareZoomPercent')(comparePercent())}`;
 
     const actions = document.createElement('div');
     actions.className = 'compare-actions';
@@ -665,17 +1130,144 @@ export async function renderCompare() {
       actions.appendChild(trash);
     }
 
-    pane.append(media, name, meta, actions);
+    pane.append(media, heading, meta, actions);
     body.appendChild(pane);
   }
+  applyCompareView();
 }
 
 function closeCompare() {
   duplicatesState.compare = null;
+  compareViewKey = '';
+  compareDrag = null;
+  compareZoom = 1;
+  comparePanX = 0;
+  comparePanY = 0;
+  if (compareExpandButton) {
+    compareExpandButton.setAttribute('aria-pressed', 'false');
+    elements.compareDialog.classList.remove('is-expanded');
+  }
   clearCompareUrls();
   elements.compareBody.replaceChildren();
+  applyCompareView();
 }
 
+/* -------------------------------------------------- compare interactions -- */
+
+if (compareZoomOutButton) compareZoomOutButton.onclick = () => zoomCompareBy(-COMPARE_ZOOM_STEP);
+if (compareZoomInButton) compareZoomInButton.onclick = () => zoomCompareBy(COMPARE_ZOOM_STEP);
+if (compareFitButton) compareFitButton.onclick = () => setCompareZoom(1);
+if (compareActualButton) {
+  compareActualButton.onclick = () => {
+    const actual = actualCompareZoom(elements.compareBody?.querySelector('.compare-media img'));
+    if (actual) setCompareZoom(actual);
+  };
+}
+if (compareExpandButton) {
+  compareExpandButton.onclick = () => {
+    const expanded = elements.compareDialog.classList.toggle('is-expanded');
+    compareExpandButton.setAttribute('aria-pressed', String(expanded));
+    // The media boxes changed size, so the pan limits must be recalculated.
+    applyCompareView();
+  };
+}
+
+elements.compareBody.addEventListener(
+  'wheel',
+  (event) => {
+    if (!elements.compareDialog.open || !event.deltaY) return;
+    if (!(event.target instanceof Element) || !event.target.closest('.compare-media')) return;
+    event.preventDefault();
+    setCompareZoom(compareZoom * (event.deltaY < 0 ? 1.2 : 1 / 1.2));
+  },
+  { passive: false },
+);
+
+elements.compareBody.addEventListener('pointerdown', (event) => {
+  if (compareZoom <= COMPARE_ZOOM_MIN) return;
+  if (compareDrag) return;
+  if (event.pointerType === 'mouse' && event.button !== 0) return;
+  const media = event.target instanceof Element ? event.target.closest('.compare-media') : null;
+  if (!media) return;
+  compareDrag = { id: event.pointerId, x: event.clientX, y: event.clientY, panX: comparePanX, panY: comparePanY };
+  try {
+    elements.compareBody.setPointerCapture(event.pointerId);
+  } catch {
+    // Pointer capture is best-effort; dragging still tracks inside the body.
+  }
+  applyCompareView();
+});
+
+elements.compareBody.addEventListener('pointermove', (event) => {
+  if (!compareDrag || event.pointerId !== compareDrag.id) return;
+  comparePanX = compareDrag.panX + (event.clientX - compareDrag.x);
+  comparePanY = compareDrag.panY + (event.clientY - compareDrag.y);
+  applyCompareView();
+});
+
+// Pointer capture may retarget the click to the body, so resolve the media
+// under the pointer when the event target itself is no longer the image.
+elements.compareBody.addEventListener('dblclick', (event) => {
+  const target = event.target instanceof Element ? event.target : null;
+  let media = target?.closest('.compare-media') || null;
+  if (!media && typeof document.elementsFromPoint === 'function') {
+    for (const node of document.elementsFromPoint(event.clientX, event.clientY)) {
+      const match = node instanceof Element ? node.closest('.compare-media') : null;
+      if (match) {
+        media = match;
+        break;
+      }
+    }
+  }
+  if (!media) return;
+  const img = media.querySelector('img');
+  if (img) toggleCompareActual(img);
+});
+
+function endCompareDrag(event) {
+  if (!compareDrag) return;
+  if (event && event.pointerId !== compareDrag.id) return;
+  const pointerId = compareDrag.id;
+  compareDrag = null;
+  if (elements.compareBody.hasPointerCapture?.(pointerId)) {
+    try {
+      elements.compareBody.releasePointerCapture(pointerId);
+    } catch {
+      // The browser may already have released the pointer.
+    }
+  }
+  applyCompareView();
+}
+
+for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  elements.compareBody.addEventListener(type, endCompareDrag);
+}
+
+document.addEventListener('keydown', (event) => {
+  if (!elements.compareDialog.open) return;
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  const target = event.target;
+  if (
+    target instanceof Element &&
+    (target.closest('input, textarea, select, [contenteditable]') || target.isContentEditable)
+  ) {
+    return;
+  }
+  if (event.key === '+' || event.key === '=') {
+    event.preventDefault();
+    zoomCompareBy(COMPARE_ZOOM_STEP);
+  } else if (event.key === '-' || event.key === '_') {
+    event.preventDefault();
+    zoomCompareBy(-COMPARE_ZOOM_STEP);
+  } else if (event.key === '0') {
+    event.preventDefault();
+    setCompareZoom(1);
+  }
+});
+
+window.addEventListener('resize', () => {
+  if (elements.compareDialog.open) applyCompareView();
+});
 
 elements.duplicatesButton.onclick = () => {
   elements.duplicatesDialog.showModal();

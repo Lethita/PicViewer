@@ -1,7 +1,7 @@
 // Entry point: locale, global shortcuts and boot.
 
 import { directoryMap, elements, isTypingTarget, revokeObjectUrls, scrollKey, state, t } from './state.js';
-import { loadFavoritesFor, loadGalleries, loadSeen, migrateLocalFavorites, sourcesFor, trimThumbnailCache } from './db.js';
+import { flushSeen, loadFavoritesFor, loadGalleries, loadSeen, migrateLocalFavorites, sourcesFor, trimThumbnailCache } from './db.js';
 import { releaseCoverUrls } from './media.js';
 import { applyZoom, moveLightbox, setSlideshow, toggleFavorite, zoomBy } from './lightbox.js';
 import { closeGalleryMenu, createGallery, loadGallery, renderDirectories, renderGalleryPicker, renderShell, restoreScroll, startNativeWatchers, stopNativeWatchers, syncViewControls } from './gallery.js';
@@ -123,6 +123,7 @@ document.addEventListener('keydown', (event) => {
 });
 
 window.addEventListener('beforeunload', () => {
+  flushSeen();
   releaseCoverUrls();
   stopNativeWatchers();
   revokeObjectUrls();

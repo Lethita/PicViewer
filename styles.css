@@ -734,12 +734,126 @@ h1 {
   border-bottom-color: #ff8f8f;
 }
 
+.dialog-compare {
+  width: min(1440px, calc(100vw - 32px));
+  height: min(920px, calc(100vh - 32px));
+  max-width: none;
+  max-height: none;
+  overflow: hidden;
+}
+
+/* Viewport-filling layout instead of the Fullscreen API: a <dialog> is not a
+   valid fullscreen target. */
+.dialog-compare.is-expanded {
+  width: calc(100vw - 8px);
+  height: calc(100vh - 8px);
+  padding: 18px;
+}
+
+.dialog-compare[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.dialog-compare .dialog-head {
+  flex: none;
+  margin-bottom: 10px;
+}
+
+.dialog-compare .dialog-head .eyebrow {
+  display: none;
+}
+
+.dialog-compare .dialog-head h2 {
+  font-size: 26px;
+}
+
+.dialog-compare .duplicates-status {
+  flex: none;
+}
+
+.compare-tools {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #20211d;
+}
+
+.compare-tool {
+  min-width: 36px;
+  height: 34px;
+  padding: 0 10px;
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.compare-tool:hover:not(:disabled) {
+  background: #2e2f38;
+}
+
+.compare-tool[aria-pressed="true"] {
+  background: #2e2f38;
+  color: var(--lime);
+}
+
+.compare-tool:disabled {
+  opacity: .35;
+  cursor: not-allowed;
+}
+
+.compare-tool-text {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.compare-zoom-level {
+  min-width: 48px;
+  text-align: center;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.compare-tool-sep {
+  width: 1px;
+  height: 22px;
+  margin: 0 4px;
+  background: var(--line);
+}
+
+.compare-hint {
+  margin-left: auto;
+  padding-right: 6px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .compare-body {
+  flex: 1 1 auto;
+  min-height: 0;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
   gap: 14px;
-  max-height: 60vh;
   overflow: auto;
+  align-content: start;
+  overscroll-behavior: contain;
 }
 
 .compare-pane {
@@ -758,21 +872,58 @@ h1 {
 }
 
 .compare-media {
-  height: 220px;
+  height: clamp(240px, 48vh, 620px);
   display: grid;
   place-items: center;
   overflow: hidden;
   border-radius: 8px;
   background: #111114;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
 }
 
+/* The shared zoom/pan variables live on the dialog so every pane stays in
+   sync; the transform only touches the image, never the pane buttons. */
 .compare-media img {
+  display: block;
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
+  transform: translate(var(--pan-x, 0px), var(--pan-y, 0px)) scale(var(--zoom, 1));
+  transform-origin: center;
+  transition: transform .16s ease-out;
+  cursor: zoom-in;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
+  will-change: transform;
+}
+
+.dialog-compare.is-zoomed .compare-media img {
+  cursor: grab;
+}
+
+.dialog-compare.is-zoomed .compare-media,
+.dialog-compare.is-zoomed .compare-media img {
+  touch-action: none;
+}
+
+.dialog-compare.is-panning .compare-media img {
+  transition: none;
+  cursor: grabbing;
+}
+
+.compare-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .compare-name {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 13px;
   font-weight: 600;
   overflow: hidden;
@@ -780,10 +931,25 @@ h1 {
   white-space: nowrap;
 }
 
+.compare-badge {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid #8b8cf866;
+  border-radius: 99px;
+  background: #8b8cf81f;
+  color: #b8b9ff;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .02em;
+  white-space: nowrap;
+  cursor: help;
+}
+
 .compare-meta {
   font-size: 12px;
   color: var(--muted);
   line-height: 1.5;
+  white-space: pre-line;
   word-break: break-all;
 }
 
@@ -805,7 +971,7 @@ h1 {
 
 .duplicate-row {
   display: grid;
-  grid-template-columns: auto 56px 1fr auto;
+  grid-template-columns: auto 56px minmax(0, 1fr) auto;
   gap: 12px;
   align-items: center;
   padding: 8px;
@@ -871,6 +1037,18 @@ h1 {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.duplicate-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px 10px;
+}
+
+.duplicate-actions .text-button {
+  font-size: 12px;
 }
 
 .dialog-actions {
@@ -1225,6 +1403,12 @@ body.dragging .drop-zone {
   }
 }
 
+@media (max-width: 900px) {
+  .compare-hint {
+    display: none;
+  }
+}
+
 @media (max-width: 680px) {
   .topbar {
     height: 66px;
@@ -1276,6 +1460,34 @@ body.dragging .drop-zone {
   .lightbox figcaption {
     bottom: 78px;
     max-width: 55%;
+  }
+
+  .dialog-compare {
+    width: calc(100vw - 16px);
+    height: calc(100vh - 16px);
+    padding: 16px;
+  }
+
+  .dialog-compare .dialog-head h2 {
+    font-size: 22px;
+  }
+
+  .compare-tools {
+    padding: 4px;
+  }
+
+  .compare-media {
+    height: clamp(220px, 42vh, 520px);
+  }
+
+  .duplicate-row {
+    grid-template-columns: auto 56px minmax(0, 1fr);
+    row-gap: 8px;
+  }
+
+  .duplicate-actions {
+    grid-column: 2 / -1;
+    justify-content: flex-start;
   }
 }
 

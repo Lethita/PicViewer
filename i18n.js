@@ -117,6 +117,13 @@ export const messages = {
     compareExact: '内容完全一致（SHA-256 相同）',
     compareSimilar: (distance) => `视觉相似（汉明距离 ${distance}）`,
     compareDifferent: '两张图不同',
+    compareFit: '适应',
+    compareActualSize: '原始大小（1:1）',
+    compareExpand: '展开对比窗口',
+    compareHint: '滚轮缩放 · 放大后拖动平移 · 双击切换 1:1 · 键盘 + − 0',
+    compareZoomPercent: (percent) => `缩放 ${percent}%`,
+    compareSuggestedKeep: '建议保留',
+    compareSuggestedKeepHint: '分辨率最高；分辨率相同时文件最大',
   },
   en: {
     title: 'PicViewer · Local Image Browser',
@@ -233,6 +240,13 @@ export const messages = {
     compareExact: 'Identical content (same SHA-256)',
     compareSimilar: (distance) => `Visually similar (Hamming distance ${distance})`,
     compareDifferent: 'These images differ',
+    compareFit: 'Fit',
+    compareActualSize: 'Actual size (1:1)',
+    compareExpand: 'Expand compare window',
+    compareHint: 'Scroll to zoom · drag to pan · double-click 1:1 · keys + − 0',
+    compareZoomPercent: (percent) => `Zoom ${percent}%`,
+    compareSuggestedKeep: 'Suggested keep',
+    compareSuggestedKeepHint: 'Highest resolution, then largest file',
   },
 };
 

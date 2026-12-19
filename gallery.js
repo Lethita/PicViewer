@@ -4,13 +4,16 @@ import { directoryMap, elements, galleryName, imageCache, isLive, isLoadedThumb,
 import { clearSeen, getThumbnail, loadFavoritesFor, pruneFavorites, putThumbnail, readCachedIndex, removeCachedIndex, removeGalleryRecord, removeSource, saveGallery, saveSource, sourcesFor, writeCachedIndex } from './db.js';
 import { buildImages, coverUrlFor, fileFor, makeThumbnail, requestVideoPoster, supportsBitmap, videoPosterFromFile } from './media.js';
 import { openLightbox } from './lightbox.js';
-import { columnCountFor, filterImages, formatDuration, sameImageSet, shortestColumn, shuffle, sortImages, thumbKeyFor, thumbnailWidthFor } from './shared.js';
+import { columnCountFor, filterImages, formatDuration, sameImageSet, shortestColumn, sortImages, thumbKeyFor, thumbnailWidthFor } from './shared.js';
 import { scanHandle } from './scan-core.js';
 import * as native from './native.js';
 
 export const BATCH_SIZE = 20;
 
 export const THUMBNAIL_CONCURRENCY = 3;
+
+/** How many folders loadGallery scans at the same time. */
+export const SCAN_CONCURRENCY = 3;
 
 export const DEFAULT_CARD_HEIGHT = 160;
 
@@ -263,26 +266,49 @@ export async function loadGallery({ rescan = false } = {}) {
 
   if (toScan.length) {
     showLoading(true);
-    for (const directory of toScan) {
-      let entries;
-      try {
-        entries = await scanDirectory(directory, (found) => {
-          if (token === loadToken) elements.imageCount.textContent = t('indexing')(found);
-        });
-      } catch {
-        // A deleted folder, an unmounted drive or a locked directory must only
-        // affect that folder, never the whole gallery.
-        directory.unavailable = true;
-        directory.count = null;
-        continue;
-      }
+    // Most of a folder scan is spent waiting on disk or the worker, so scan a
+    // few folders concurrently instead of one after another. A shared cursor
+    // hands out work; JS is single-threaded so the index update is atomic.
+    const queue = [...toScan];
+    let nextIndex = 0;
+    const progress = new Map();
+    const reportProgress = (directory, found) => {
       if (token !== loadToken) return;
-      directory.unavailable = false;
-      imageCache.set(directory.id, buildImages(directory, entries));
-      directory.count = imageCache.get(directory.id).length;
-      directory.scannedAt = Date.now();
-      writeCachedIndex(directory, entries);
-    }
+      // Each scan restarts its count at zero, and concurrent folders finish at
+      // different times, so keep each folder's high-water mark and show their
+      // sum: the displayed total can only move forward, never jump backwards.
+      const previous = progress.get(directory.id) || 0;
+      progress.set(directory.id, Math.max(previous, found || 0));
+      let total = 0;
+      for (const value of progress.values()) total += value;
+      elements.imageCount.textContent = t('indexing')(total);
+    };
+    const runScanWorker = async () => {
+      while (nextIndex < queue.length) {
+        if (token !== loadToken) return;
+        const directory = queue[nextIndex++];
+        let entries;
+        try {
+          entries = await scanDirectory(directory, (found) => reportProgress(directory, found));
+        } catch {
+          // A deleted folder, an unmounted drive or a locked directory must only
+          // affect that folder, never the whole gallery. A stale load must not
+          // mark anything at all.
+          if (token !== loadToken) return;
+          directory.unavailable = true;
+          directory.count = null;
+          continue;
+        }
+        if (token !== loadToken) return;
+        directory.unavailable = false;
+        imageCache.set(directory.id, buildImages(directory, entries));
+        directory.count = imageCache.get(directory.id).length;
+        directory.scannedAt = Date.now();
+        writeCachedIndex(directory, entries);
+      }
+    };
+    const workerCount = Math.min(SCAN_CONCURRENCY, queue.length);
+    await Promise.all(Array.from({ length: workerCount }, runScanWorker));
     if (token !== loadToken) return;
     const next = collectImages(activeDirectories);
     if (!sameImageSet(next, state.images)) setImages(next);

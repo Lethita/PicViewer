@@ -110,6 +110,43 @@ test('sameImageSet compares by key regardless of order', () => {
   assert.equal(sameImageSet(left, [{ key: 'a' }, { key: 'c' }]), false);
 });
 
+test('sameImageSet treats a changed cacheKey as a different image', () => {
+  const left = [
+    { key: 'a', cacheKey: 'dir:a.jpg:10:20' },
+    { key: 'b', cacheKey: 'dir:b.jpg:30:40' },
+  ];
+  assert.equal(
+    sameImageSet(left, [
+      { key: 'b', cacheKey: 'dir:b.jpg:30:40' },
+      { key: 'a', cacheKey: 'dir:a.jpg:10:20' },
+    ]),
+    true,
+    'same keys and cacheKeys in another order are unchanged',
+  );
+  assert.equal(
+    sameImageSet(left, [
+      { key: 'b', cacheKey: 'dir:b.jpg:30:40' },
+      { key: 'a', cacheKey: 'dir:a.jpg:11:20' },
+    ]),
+    false,
+    'same key with a new size is a change',
+  );
+  assert.equal(
+    sameImageSet(left, [
+      { key: 'b', cacheKey: 'dir:b.jpg:30:40' },
+      { key: 'a', cacheKey: 'dir:a.jpg:10:21' },
+    ]),
+    false,
+    'same key with a new lastModified is a change',
+  );
+  assert.equal(sameImageSet([{ key: 'a' }], [{ key: 'a' }]), true, 'a missing cacheKey falls back to the key');
+  assert.equal(
+    sameImageSet([{ key: 'a' }], [{ key: 'a', cacheKey: 'dir:a.jpg:10:20' }]),
+    false,
+    'a missing cacheKey only equals another missing cacheKey',
+  );
+});
+
 test('clamp keeps zoom and pan values inside their range', () => {
   assert.equal(clamp(5, 0.5, 4), 4);
   assert.equal(clamp(0, 0.5, 4), 0.5);
@@ -264,6 +301,47 @@ test('groupSimilarImages clusters close dHashes with guards', () => {
   assert.equal(banded.length, 1, 'band indexing finds near duplicates in the first band');
 });
 
+test('groupSimilarImages finds hashes that differ across all four 16-bit bands', () => {
+  const base = { width: 900, height: 600, size: 1000 };
+  const zero = { key: 'zero', ...base, dhash: '0000000000000000' };
+  const fourBits = { key: 'four', ...base, dhash: '1000100010001000' }; // distance 4, spread over 4 nibbles
+  const sixBits = { key: 'six', ...base, dhash: '1100110010001000' }; // distance 6, spread over 6 nibbles
+
+  // These differ from `zero` inside every 16-bit band, so the old 4-band index
+  // never compared them even though they are within the default maxDistance.
+  const groups = groupSimilarImages([zero, fourBits, sixBits]);
+  assert.equal(groups.length, 1);
+  assert.deepEqual(groups[0].map((item) => item.key).sort(), ['four', 'six', 'zero']);
+
+  // Same idea from a non-zero base: one flipped bit in nibbles 1, 5, 9 and 13.
+  const nonzero = { key: 'base', ...base, dhash: '0123456789abcdef' };
+  const spread = { key: 'spread', ...base, dhash: '0023446788abccef' };
+  assert.equal(hammingDistanceHex(nonzero.dhash, spread.dhash), 4);
+  const nonzeroGroups = groupSimilarImages([nonzero, spread]);
+  assert.equal(nonzeroGroups.length, 1);
+  assert.deepEqual(nonzeroGroups[0].map((item) => item.key).sort(), ['base', 'spread']);
+});
+
+test('groupSimilarImages compares every pair once maxDistance reaches 16', () => {
+  const base = { width: 900, height: 600, size: 1000 };
+  const zero = { key: 'zero', ...base, dhash: '0000000000000000' };
+  const sixteenBits = { key: 'sixteen', ...base, dhash: '1111111111111111' }; // distance 16, one bit per nibble
+  const opposite = { key: 'opposite', ...base, dhash: 'ffffffffffffffff' }; // distance 64
+  assert.equal(
+    groupSimilarImages([zero, sixteenBits], { maxDistance: 6 }).length,
+    0,
+    'distance 16 is too far by default',
+  );
+  const groups = groupSimilarImages([zero, sixteenBits], { maxDistance: 16 });
+  assert.equal(groups.length, 1, 'maxDistance 16 falls back to one bucket');
+  assert.deepEqual(groups[0].map((item) => item.key).sort(), ['sixteen', 'zero']);
+  assert.equal(
+    groupSimilarImages([zero, opposite], { maxDistance: 16 }).length,
+    0,
+    'the maxDistance guard still rejects hashes that are farther apart',
+  );
+});
+
 test('devVersion bumps the patch and appends -dev', () => {
   assert.equal(devVersion('0.0.2'), '0.0.3-dev');
   assert.equal(devVersion('1.2.9'), '1.2.10-dev');
@@ -294,6 +372,23 @@ test('filterImages applies query, kind, folder, favorites and unseen', () => {
   );
 });
 
+test('filterImages prefers the precomputed searchText and falls back to name and path', () => {
+  const images = [
+    { key: 'a', name: 'Beach.jpg', relativePath: 'Beach.jpg', searchText: 'beach.jpg\ncustom-tag' },
+    { key: 'b', name: 'Alpha.jpg', relativePath: 'sub/Alpha.jpg' },
+  ];
+  const base = { query: '', kind: 'all', directoryId: 'all' };
+  assert.deepEqual(filterImages(images, { ...base, query: 'custom-tag' }).map((i) => i.key), ['a']);
+  assert.deepEqual(filterImages(images, { ...base, query: 'beach' }).map((i) => i.key), ['a']);
+  assert.deepEqual(filterImages(images, { ...base, query: 'sub/alpha' }).map((i) => i.key), ['b']);
+  // Without searchText the name and path are still joined with a newline and lowercased.
+  assert.deepEqual(filterImages(images, { ...base, query: 'alpha.jpg\nsub' }).map((i) => i.key), ['b']);
+
+  const precomputedOnly = { key: 'c', name: 'Beach-extra.jpg', relativePath: 'hidden/Beach-extra.jpg', searchText: 'only-this' };
+  assert.deepEqual(filterImages([precomputedOnly], { ...base, query: 'beach' }), [], 'searchText replaces the fallback haystack');
+  assert.deepEqual(filterImages([precomputedOnly], { ...base, query: 'only-this' }).map((i) => i.key), ['c']);
+});
+
 test('sortImages orders by newest, name, favorites and shuffle', () => {
   assert.deepEqual(sortImages(sampleImages, 'newest').map((i) => i.key), ['a', 'c', 'b']);
   assert.deepEqual(sortImages(sampleImages, 'name', { locale: 'en' }).map((i) => i.key), ['b', 'a', 'c']);
@@ -302,4 +397,32 @@ test('sortImages orders by newest, name, favorites and shuffle', () => {
   assert.deepEqual(sortImages(sampleImages, 'random', { random: () => 0 }).map((i) => i.key), ['b', 'c', 'a']);
   // The input array is never mutated.
   assert.deepEqual(sampleImages.map((i) => i.key), ['a', 'b', 'c']);
+});
+
+test('sortImages name ordering stays locale-aware across repeated calls', () => {
+  const images = [
+    { key: 'z', name: 'Zeta.jpg' },
+    { key: 'a', name: 'alpha.jpg' },
+    { key: 'b', name: 'Beta.jpg' },
+    { key: 'g', name: 'gamma.jpg' },
+  ];
+  const expected = ['a', 'b', 'g', 'z'];
+  assert.deepEqual(sortImages(images, 'name', { locale: 'en' }).map((i) => i.key), expected);
+  // The cached collator is reused and yields the same order.
+  assert.deepEqual(sortImages(images, 'name', { locale: 'en' }).map((i) => i.key), expected);
+  assert.deepEqual(images.map((i) => i.key), ['z', 'a', 'b', 'g'], 'input order is untouched');
+
+  // Equal favorite timestamps use the same collator for the tie-break.
+  const tied = [
+    { key: 'x', name: 'delta.jpg' },
+    { key: 'y', name: 'Charlie.jpg' },
+  ];
+  const favoritesOrder = new Map([
+    ['x', 1],
+    ['y', 1],
+  ]);
+  assert.deepEqual(
+    sortImages(tied, 'favorited', { favoritesOrder, locale: 'en' }).map((i) => i.key),
+    ['y', 'x'],
+  );
 });

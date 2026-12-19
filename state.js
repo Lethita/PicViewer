@@ -4,8 +4,10 @@ import { messages } from './i18n.js';
 
 export const OBJECT_URL_LIMIT = 600;
 
+const storedLocale = localStorage.getItem('locale');
+
 export const state = {
-  locale: localStorage.getItem('locale') || 'zh',
+  locale: storedLocale === 'en' ? 'en' : 'zh',
   galleries: [],
   activeGallery: localStorage.getItem('activeGallery') || 'default',
   directories: [],

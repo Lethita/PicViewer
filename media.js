@@ -103,18 +103,36 @@ export async function makeThumbnail(file, width) {
 /* -------------------------------------------------------------------------- */
 /* scanning                                                                   */
 
+/**
+ * Rebuilds the absolute path of a native entry restored from the sharded
+ * index. `writeCachedIndex` only persists the relative path (it stays valid
+ * when the folder is moved), so the root comes from the source record.
+ * Browser (handle) sources have no absolute path.
+ */
+function nativeEntryPath(directory, relativePath) {
+  if (directory?.kind !== 'path' || !directory.path || !relativePath) return undefined;
+  const windows = directory.path.includes('\\') || /^[A-Za-z]:/.test(directory.path);
+  const separator = windows ? '\\' : '/';
+  const base = directory.path.replace(/[\\/]+$/, '');
+  return `${base}${separator}${relativePath.split('/').filter(Boolean).join(separator)}`;
+}
+
 export function buildImages(directory, entries) {
   return entries.map((entry) => {
     const image = {
       key: `${directory.id}:${entry.relativePath}`,
       name: entry.name,
+      // Precomputed so gallery filtering never rebuilds/lowercases the haystack.
+      searchText: `${entry.name}\n${entry.relativePath || ''}`.toLowerCase(),
       kind: entry.kind || 'image',
       relativePath: entry.relativePath,
       path: `${directory.name}/${entry.relativePath}`,
       size: entry.size || 0,
       lastModified: entry.lastModified || 0,
       directoryId: directory.id,
-      absolutePath: entry.absolutePath,
+      // Entries restored from the index carry no absolute path; rebuild it
+      // from the source root so native thumbnails/hashing keep working.
+      absolutePath: entry.absolutePath || nativeEntryPath(directory, entry.relativePath),
       handle: entry.handle,
       file: entry.file,
     };
@@ -207,8 +225,16 @@ export async function quickHashOfFile(file) {
 
 export const fullHashOfFile = async (file) => digestHex(await file.arrayBuffer());
 
-export async function dhashOfFile(file) {
-  const bitmap = await createImageBitmap(file);
+/**
+ * Computes a 9x8 difference hash from an encoded image blob (a cached
+ * thumbnail or a File). Returns the encoded dimensions so callers can fall
+ * back to them when the natural size is unknown.
+ * @param {Blob} blob
+ * @returns {Promise<{dhash: string, width: number, height: number, flat: boolean}>}
+ */
+export async function dhashOfBlob(blob) {
+  if (!supportsBitmap) throw new Error('createImageBitmap unavailable');
+  const bitmap = await createImageBitmap(blob);
   try {
     const canvas = document.createElement('canvas');
     canvas.width = 9;
@@ -225,6 +251,10 @@ export async function dhashOfFile(file) {
   } finally {
     bitmap.close();
   }
+}
+
+export async function dhashOfFile(file) {
+  return dhashOfBlob(file);
 }
 
 /** Revokes the blob URLs kept for inline <video> covers. */
