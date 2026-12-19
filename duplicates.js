@@ -298,10 +298,15 @@ export async function collectLibraryImages(onProgress) {
   const seenHandles = [];
   const seenAbsolutePaths = new Set();
   let processed = 0;
+  let reportedImages = 0;
+  const reportProgress = (images = collected.length) => {
+    reportedImages = Math.max(reportedImages, images);
+    onProgress?.(processed, sources.length, reportedImages);
+  };
 
   for (const source of sources) {
     if (duplicatesState.cancelled) break;
-    onProgress?.(processed, sources.length);
+    reportProgress();
 
     // The same folder can be linked from several galleries; each link is its
     // own source with its own directory id, so its cache keys would differ.
@@ -311,7 +316,7 @@ export async function collectLibraryImages(onProgress) {
     if (nativeKey) {
       if (seenNativePaths.has(nativeKey)) {
         processed += 1;
-        onProgress?.(processed, sources.length);
+        reportProgress();
         continue;
       }
       seenNativePaths.add(nativeKey);
@@ -329,7 +334,7 @@ export async function collectLibraryImages(onProgress) {
       }
       if (duplicateHandle) {
         processed += 1;
-        onProgress?.(processed, sources.length);
+        reportProgress();
         continue;
       }
       seenHandles.push(source.handle);
@@ -340,7 +345,7 @@ export async function collectLibraryImages(onProgress) {
       images = await readIndexedImages(source);
       if (!images) {
         try {
-          const entries = await scanDirectory(source);
+          const entries = await scanDirectory(source, (found) => reportProgress(collected.length + found));
           images = buildImages(source, entries);
           source.count = entries.length;
           source.scannedAt = Date.now();
@@ -370,7 +375,7 @@ export async function collectLibraryImages(onProgress) {
       });
     }
     processed += 1;
-    onProgress?.(processed, sources.length);
+    reportProgress();
   }
   lastCollectedDirectoryIds = collectedDirectoryIds;
   return collected;
@@ -525,8 +530,8 @@ export async function scanDuplicates() {
 
   try {
     duplicatesState.selected.clear();
-    const library = await collectLibraryImages((done, total) => {
-      setDuplicatesStatus(t('duplicatesPreparing')(done, total));
+    const library = await collectLibraryImages((done, total, images) => {
+      setDuplicatesStatus(t('duplicatesPreparing')(done, total, images));
     });
     if (duplicatesState.cancelled) return;
 

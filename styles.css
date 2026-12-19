@@ -14,6 +14,11 @@
   box-sizing: border-box;
 }
 
+/* Author `display` rules (e.g. .primary-button) beat the UA [hidden] rule. */
+[hidden] {
+  display: none !important;
+}
+
 html {
   scroll-behavior: smooth;
 }
@@ -121,6 +126,14 @@ input:focus-visible {
 .primary-button:hover {
   transform: translateY(-2px);
   filter: brightness(1.05);
+}
+
+.primary-button:disabled,
+.text-button:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+  transform: none;
+  filter: none;
 }
 
 .primary-button svg,

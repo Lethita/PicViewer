@@ -586,6 +586,11 @@ export async function runSmoke(page, { log = console.log } = {}) {
   );
   await page.waitForFunction(() => document.querySelectorAll('#duplicatesList .duplicate-group').length > 0);
   assert.equal(
+    await page.locator('#duplicatesCompareButton').isVisible(),
+    false,
+    'the compare button must stay hidden until two rows are selected',
+  );
+  assert.equal(
     await page.locator('#duplicatesList .duplicate-group').count(),
     30,
     'a large result set starts with one render chunk',
