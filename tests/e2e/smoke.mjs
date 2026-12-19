@@ -326,7 +326,8 @@ export async function runSmoke(page, { log = console.log } = {}) {
   assert.ok((await similarGroup.count()) > 0, 'the re-encoded copy shows up as similar');
 
   step('duplicates: hiding removes the card from the gallery and can be restored');
-  await exactGroup.locator('.duplicate-row', { hasText: 'dup-b.jpg' }).locator('.duplicate-toggle').click();
+  await exactGroup.locator('.duplicate-row', { hasText: 'dup-b.jpg' }).locator('.duplicate-check').check();
+  await page.locator('#duplicatesHideSelectedButton').click();
   await page.waitForTimeout(400);
   assert.equal(await page.locator('.photo-card').count(), cardsBeforeHiding - 1);
   assert.match(await page.locator('#duplicatesRestoreButton').textContent(), /恢复隐藏（1）/);
@@ -492,7 +493,8 @@ export async function runSmoke(page, { log = console.log } = {}) {
   await page.waitForSelector('#compareDialog[open]');
   await page.waitForFunction(() => document.querySelectorAll('#compareBody .compare-pane').length === 4);
   assert.match(await page.locator('#compareVerdict').textContent(), /内容完全一致/);
-  assert.equal(await page.locator('.compare-actions .danger').count(), 0, 'the browser build cannot delete files');
+  assert.equal(await page.locator('#compareTrashRest').isVisible(), false, 'the browser build cannot delete files');
+  assert.equal(await page.locator('#compareNav').isVisible(), true);
   await page.keyboard.press('Escape');
   await page.waitForTimeout(200);
 
@@ -510,7 +512,7 @@ export async function runSmoke(page, { log = console.log } = {}) {
   await page.waitForTimeout(200);
   await page.keyboard.press('Escape');
 
-  step('duplicates: row keep-only hides every other copy in the group');
+  step('duplicates: review keeps the chosen copy and advances');
   await page.locator('#duplicatesButton').click();
   await page.waitForSelector('#duplicatesDialog[open]');
   const keepGroup = page
@@ -518,14 +520,25 @@ export async function runSmoke(page, { log = console.log } = {}) {
     .filter({ has: page.locator('.duplicate-group-head', { hasText: '完全相同' }) })
     .filter({ hasText: 'dup-a.jpg' });
   const keepRowsBefore = await keepGroup.locator('.duplicate-row').count();
-  await keepGroup.locator('.duplicate-row').first().locator('.duplicate-keep').click();
+  await keepGroup.locator('.duplicate-group-compare').click();
+  await page.waitForSelector('#compareDialog[open]');
+  await page.waitForFunction(() => document.querySelectorAll('#compareBody .compare-pane').length >= 2);
+  assert.equal(await page.locator('#compareNav').isVisible(), true);
+  assert.equal(await page.locator('.compare-pane.is-keeper').count(), 1);
+  await page.locator('#compareKeepNext').click();
   await page.waitForTimeout(400);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(300);
   assert.equal(
     await keepGroup.locator('.duplicate-row.is-hidden').count(),
     keepRowsBefore - 1,
-    'the keep button should hide every other member of the group',
+    'review keep should hide every other member of the group',
   );
   assert.equal(await page.locator('#duplicatesRestoreButton').isVisible(), true);
+  await page.locator('#duplicatesRestoreButton').click();
+  await page.waitForTimeout(300);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
 
   // ---------------------------------------------------------------- memory --
   step('memory: off-screen cards release decoded thumbnails and reload on scroll back');

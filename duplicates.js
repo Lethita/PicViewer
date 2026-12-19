@@ -762,8 +762,13 @@ function releaseDuplicateThumb(img) {
 
 export function createDuplicateRow(image, group) {
   const hidden = state.hidden.has(image.key);
+  const suggestedKey = suggestedKeepKey(group);
   const row = document.createElement('div');
   row.className = `duplicate-row${hidden ? ' is-hidden' : ''}`;
+  row.onclick = (event) => {
+    if (event.target instanceof Element && event.target.closest('input,button')) return;
+    openCompare(group, image.key);
+  };
 
   const check = document.createElement('input');
   check.type = 'checkbox';
@@ -806,33 +811,34 @@ export function createDuplicateRow(image, group) {
 
   const info = document.createElement('div');
   info.className = 'duplicate-info';
+  const titleRow = document.createElement('div');
+  titleRow.className = 'duplicate-title-row';
   const name = document.createElement('div');
   name.className = 'duplicate-name';
   name.textContent = image.name;
+  titleRow.appendChild(name);
+  if (image.key === suggestedKey) {
+    const badge = document.createElement('span');
+    badge.className = 'duplicate-badge is-suggested';
+    badge.textContent = t('compareSuggestedKeep');
+    badge.title = t('compareSuggestedKeepHint');
+    titleRow.appendChild(badge);
+  }
+  if (hidden) {
+    const badge = document.createElement('span');
+    badge.className = 'duplicate-badge is-hidden';
+    badge.textContent = t('duplicatesHidden');
+    titleRow.appendChild(badge);
+  }
   const detail = document.createElement('div');
   detail.className = 'duplicate-detail';
   const galleryLabel = image.galleryName ? `${image.galleryName} · ` : '';
-  detail.textContent = `${galleryLabel}${image.path} · ${formatBytes(image.size || 0)}`;
-  info.append(name, detail);
+  const record = fingerprintCache.get(image.cacheKey) || {};
+  const dimensions = record.width > 0 && record.height > 0 ? `${record.width}×${record.height} · ` : '';
+  detail.textContent = `${galleryLabel}${image.path} · ${dimensions}${formatBytes(image.size || 0)}`;
+  info.append(titleRow, detail);
 
-  const actions = document.createElement('div');
-  actions.className = 'duplicate-actions';
-
-  const keep = document.createElement('button');
-  keep.type = 'button';
-  keep.className = 'text-button duplicate-keep';
-  keep.textContent = t('duplicatesKeepOnly');
-  keep.onclick = () => keepOnly(image, group);
-  actions.appendChild(keep);
-
-  const toggle = document.createElement('button');
-  toggle.type = 'button';
-  toggle.className = 'text-button duplicate-toggle';
-  toggle.textContent = hidden ? t('duplicatesUnhide') : t('duplicatesHide');
-  toggle.onclick = () => toggleHidden(image);
-  actions.appendChild(toggle);
-
-  row.append(check, thumb, info, actions);
+  row.append(check, thumb, info);
   return row;
 }
 
@@ -907,12 +913,24 @@ function keeperKeyForGroup(group) {
   return suggestedKeepKey(group) || group[0]?.key || null;
 }
 
+function offerHiddenUndo(snapshot, message) {
+  toast(message, {
+    label: t('undo'),
+    onClick: () => {
+      state.hidden = new Set(snapshot);
+      persistHiddenState();
+      renderDuplicatesDialog();
+    },
+  });
+}
+
 async function keepOnePerFilteredGroup() {
   const groups = duplicatesFilteredGroups.filter((group) => group.length > 1);
   if (!groups.length) return;
   const hideCount = groups.reduce((total, group) => total + group.length - 1, 0);
   const confirmed = await confirmAction(t('confirmKeepBestBatch')(hideCount));
   if (!confirmed) return;
+  const snapshot = new Set(state.hidden);
   let changed = false;
   let hidden = 0;
   for (const group of groups) {
@@ -935,7 +953,7 @@ async function keepOnePerFilteredGroup() {
   duplicatesState.selected.clear();
   if (changed) persistHiddenState();
   renderDuplicatesDialog();
-  if (hidden) toast(t('duplicatesKeptOne')(hidden));
+  if (hidden) offerHiddenUndo(snapshot, t('duplicatesKeptOne')(hidden));
 }
 
 async function keepOnePerFilteredGroupAndTrash() {
@@ -1004,11 +1022,18 @@ async function keepOnePerFilteredGroupAndTrash() {
 export function renderDuplicatesDialog() {
   if (!elements.duplicatesList) return;
   elements.duplicatesScanButton.disabled = duplicatesState.running;
+  elements.duplicatesScanButton.hidden = duplicatesState.running;
   elements.duplicatesScanButton.textContent = duplicatesState.scanned ? t('duplicatesRescan') : t('duplicatesScan');
   elements.duplicatesCancelButton.hidden = !duplicatesState.running;
   elements.duplicatesRestoreButton.hidden = state.hidden.size === 0;
   elements.duplicatesRestoreButton.textContent = t('duplicatesRestore')(state.hidden.size);
 
+  const previousScroll = elements.duplicatesDialog.open ? elements.duplicatesList.scrollTop : 0;
+  if (duplicateThumbObserver) duplicateThumbObserver.disconnect();
+  if (duplicatesMoreObserver) {
+    duplicatesMoreObserver.disconnect();
+    duplicatesMoreObserver = null;
+  }
   if (duplicatesState.running) {
     for (const button of [
       elements.duplicatesCompareButton,
@@ -1017,18 +1042,14 @@ export function renderDuplicatesDialog() {
     ]) {
       button.hidden = true;
     }
+    duplicatesRenderedGroups = 0;
     duplicatesFilteredGroups = [];
     if (elements.duplicatesLevels) elements.duplicatesLevels.replaceChildren();
+    elements.duplicatesList.replaceChildren();
     renderDuplicatesBatchControls();
     return;
   }
 
-  const previousScroll = elements.duplicatesDialog.open ? elements.duplicatesList.scrollTop : 0;
-  if (duplicateThumbObserver) duplicateThumbObserver.disconnect();
-  if (duplicatesMoreObserver) {
-    duplicatesMoreObserver.disconnect();
-    duplicatesMoreObserver = null;
-  }
   elements.duplicatesList.replaceChildren();
   if (!duplicatesState.scanned) {
     duplicatesRenderedGroups = 0;
@@ -1088,9 +1109,10 @@ export function renderDuplicatesDialog() {
     }
   }
 
-  const appendGroup = (heading, items) => {
+  const appendGroup = (heading, items, level) => {
     const section = document.createElement('div');
     section.className = 'duplicate-group';
+    section.dataset.level = level || 'exact';
     const head = document.createElement('div');
     head.className = 'duplicate-group-head';
     const title = document.createElement('span');
@@ -1110,13 +1132,21 @@ export function renderDuplicatesDialog() {
       syncDuplicateSelectionDom();
     };
     const label = document.createElement('span');
+    label.className = 'duplicate-group-label';
     label.textContent = heading;
     title.append(select, label);
+    const visibleCount = items.filter((image) => !state.hidden.has(image.key)).length;
+    if (items.length > 1 && visibleCount === 1) {
+      const handled = document.createElement('span');
+      handled.className = 'duplicate-group-state';
+      handled.textContent = t('duplicatesGroupHandled');
+      title.appendChild(handled);
+    }
     const compare = document.createElement('button');
     compare.type = 'button';
     compare.className = 'text-button duplicate-group-compare';
     compare.textContent = t('duplicatesCompare');
-    compare.onclick = () => openCompare(items, items[0]?.key);
+    compare.onclick = () => openCompare(items, suggestedKeepKey(items) || items[0]?.key || null);
     head.append(title, compare);
     section.appendChild(head);
     items.forEach((image) => section.appendChild(createDuplicateRow(image, items)));
@@ -1137,13 +1167,14 @@ export function renderDuplicatesDialog() {
   const entries = [
     ...visibleExact.map((items) => {
       const wasted = items.slice(1).reduce((total, image) => total + (image.size || 0), 0);
-      return { heading: t('exactGroup')(items.length, formatBytes(wasted)), items };
+      return { heading: t('exactGroup')(items.length, formatBytes(wasted)), items, level: 'exact' };
     }),
     ...visibleSimilar.map(({ group: items, info }) => ({
       heading: `${t('similarGroup')(items.length)} · ${similarityLevelLabel(info.level)}（${t('similarityDistance')(
         Number.isFinite(info.distance) ? info.distance : '?',
       )}）`,
       items,
+      level: info.level,
     })),
   ];
   duplicatesFilteredGroups = entries.map((entry) => entry.items);
@@ -1182,7 +1213,7 @@ export function renderDuplicatesDialog() {
   const loadMore = () => {
     const next = Math.min(entries.length, duplicatesRenderedGroups + DUPLICATE_GROUP_CHUNK);
     for (let index = duplicatesRenderedGroups; index < next; index += 1) {
-      appendGroup(entries[index].heading, entries[index].items);
+      appendGroup(entries[index].heading, entries[index].items, entries[index].level);
     }
     duplicatesRenderedGroups = next;
     renderMoreButton();
@@ -1190,7 +1221,7 @@ export function renderDuplicatesDialog() {
 
   const initial = Math.min(entries.length, Math.max(DUPLICATE_GROUP_CHUNK, duplicatesRenderedGroups));
   for (let index = 0; index < initial; index += 1) {
-    appendGroup(entries[index].heading, entries[index].items);
+    appendGroup(entries[index].heading, entries[index].items, entries[index].level);
   }
   duplicatesRenderedGroups = initial;
   renderMoreButton();
@@ -1211,6 +1242,7 @@ export let comparePanY = 0;
 
 let compareDrag = null;
 let compareViewKey = '';
+let compareGroupIndex = -1;
 
 const compareZoomOutButton = document.getElementById('compareZoomOut');
 const compareZoomInButton = document.getElementById('compareZoomIn');
@@ -1425,7 +1457,11 @@ function loadCompareThumbnail(img, image) {
 }
 
 export function openCompare(group, primaryKey) {
-  duplicatesState.compare = { group, primaryKey: primaryKey || group[0]?.key || null };
+  compareGroupIndex = duplicatesFilteredGroups.indexOf(group);
+  duplicatesState.compare = {
+    group,
+    primaryKey: primaryKey || suggestedKeepKey(group) || group[0]?.key || null,
+  };
   compareViewKey = compareKeyFor(group);
   resetCompareView();
   if (!elements.compareDialog.open) elements.compareDialog.showModal();
@@ -1446,14 +1482,12 @@ export async function renderCompare() {
     return;
   }
   const group = compareState.group;
-  const ordered = [...group].sort((left, right) => {
-    if (left.key === compareState.primaryKey) return -1;
-    if (right.key === compareState.primaryKey) return 1;
-    return 0;
-  });
+  if (!group.some((image) => image.key === compareState.primaryKey)) {
+    compareState.primaryKey = suggestedKeepKey(group) || group[0]?.key || null;
+  }
 
   // A pruned/replaced group invalidates the previous zoom, pan and drag.
-  const viewKey = compareKeyFor(ordered);
+  const viewKey = compareKeyFor(group);
   if (viewKey !== compareViewKey) {
     compareViewKey = viewKey;
     resetCompareView();
@@ -1461,15 +1495,18 @@ export async function renderCompare() {
     compareDrag = null;
   }
 
-  elements.compareVerdict.textContent = compareVerdict(ordered);
+  elements.compareVerdict.textContent = compareVerdict(group);
   clearCompareUrls();
   body.replaceChildren();
 
   const suggestedKey = suggestedKeepKey(group);
+  const keeperKey = compareState.primaryKey;
 
-  for (const image of ordered) {
+  for (const image of group) {
+    const isHidden = state.hidden.has(image.key);
     const pane = document.createElement('div');
-    pane.className = `compare-pane${state.hidden.has(image.key) ? ' is-hidden' : ''}`;
+    pane.className = `compare-pane${isHidden ? ' is-hidden' : ''}${image.key === keeperKey ? ' is-keeper' : ''}`;
+    pane.dataset.imageKey = image.key;
 
     const media = document.createElement('div');
     media.className = 'compare-media';
@@ -1498,6 +1535,40 @@ export async function renderCompare() {
       badge.title = t('compareSuggestedKeepHint');
       heading.appendChild(badge);
     }
+    if (isHidden) {
+      const badge = document.createElement('span');
+      badge.className = 'compare-badge is-hidden';
+      badge.textContent = t('duplicatesHidden');
+      heading.appendChild(badge);
+    }
+    const pick = document.createElement('label');
+    pick.className = 'compare-pick';
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = 'compareKeeper';
+    radio.className = 'compare-picker';
+    radio.checked = image.key === keeperKey;
+    radio.setAttribute('aria-label', t('comparePickKeeper'));
+    radio.addEventListener('change', () => {
+      if (radio.checked) selectCompareKeeper(image.key);
+    });
+    const pickText = document.createElement('span');
+    pickText.textContent = t('comparePickKeeper');
+    pick.append(radio, pickText);
+    heading.appendChild(pick);
+    if (image.absolutePath && native.available()) {
+      const reveal = document.createElement('button');
+      reveal.type = 'button';
+      reveal.className = 'compare-reveal';
+      reveal.textContent = '\u2197';
+      reveal.title = t('duplicatesReveal');
+      reveal.setAttribute('aria-label', t('duplicatesReveal'));
+      reveal.onclick = (event) => {
+        event.stopPropagation();
+        native.revealInFolder(image.absolutePath).catch(() => {});
+      };
+      heading.appendChild(reveal);
+    }
 
     const record = fingerprintCache.get(image.cacheKey) || {};
     const dimensions = record.width > 0 && record.height > 0 ? `${record.width}×${record.height} · ` : '';
@@ -1507,49 +1578,155 @@ export async function renderCompare() {
     meta.dataset.compareInfo = baseMeta;
     meta.textContent = `${baseMeta} · ${t('compareZoomPercent')(comparePercent())}`;
 
-    const actions = document.createElement('div');
-    actions.className = 'compare-actions';
-
-    const keep = document.createElement('button');
-    keep.type = 'button';
-    keep.className = 'text-button';
-    keep.textContent = t('duplicatesKeepOnly');
-    keep.onclick = () => keepOnly(image, group);
-    actions.appendChild(keep);
-
-    const hide = document.createElement('button');
-    hide.type = 'button';
-    hide.className = 'text-button';
-    hide.textContent = state.hidden.has(image.key) ? t('duplicatesUnhide') : t('duplicatesHide');
-    hide.onclick = () => toggleHidden(image);
-    actions.appendChild(hide);
-
-    if (image.absolutePath && native.available()) {
-      const reveal = document.createElement('button');
-      reveal.type = 'button';
-      reveal.className = 'text-button';
-      reveal.textContent = t('duplicatesReveal');
-      reveal.onclick = () => native.revealInFolder(image.absolutePath).catch(() => {});
-      actions.appendChild(reveal);
-
-      const trash = document.createElement('button');
-      trash.type = 'button';
-      trash.className = 'text-button danger';
-      trash.textContent = t('duplicatesTrash');
-      trash.onclick = () => trashImages([image]);
-      actions.appendChild(trash);
-    }
-
-    pane.append(media, heading, meta, actions);
+    pane.append(media, heading, meta);
     body.appendChild(pane);
   }
   applyCompareView();
+  updateCompareReviewControls();
+}
+
+function compareKeeperImage(compareState = duplicatesState.compare) {
+  if (!compareState) return null;
+  return compareState.group.find((image) => image.key === compareState.primaryKey) || compareState.group[0] || null;
+}
+
+function selectCompareKeeper(imageKey) {
+  const compareState = duplicatesState.compare;
+  if (!compareState) return;
+  compareState.primaryKey = imageKey;
+  for (const pane of elements.compareBody.querySelectorAll('.compare-pane')) {
+    const selected = pane.dataset.imageKey === imageKey;
+    pane.classList.toggle('is-keeper', selected);
+    const radio = pane.querySelector('.compare-picker');
+    if (radio) radio.checked = selected;
+  }
+  updateCompareReviewControls();
+}
+
+function updateCompareReviewControls() {
+  const compareState = duplicatesState.compare;
+  if (!compareState) return;
+  const keeper = compareKeeperImage(compareState);
+  if (elements.compareKeeperHint) {
+    elements.compareKeeperHint.textContent = keeper ? t('compareKeepTarget')(keeper.name) : '';
+  }
+  const groups = duplicatesFilteredGroups;
+  if (compareGroupIndex < 0 || groups[compareGroupIndex] !== compareState.group) {
+    const found = groups.indexOf(compareState.group);
+    if (found >= 0) compareGroupIndex = found;
+  }
+  const trackable =
+    compareGroupIndex >= 0 &&
+    compareGroupIndex < groups.length &&
+    groups[compareGroupIndex] === compareState.group;
+  if (elements.compareNav) elements.compareNav.hidden = !trackable;
+  if (trackable) {
+    if (elements.compareGroupPosition) {
+      elements.compareGroupPosition.textContent = t('compareGroupPosition')(compareGroupIndex + 1, groups.length);
+    }
+    if (elements.comparePrevGroup) elements.comparePrevGroup.disabled = compareGroupIndex <= 0;
+    if (elements.compareNextGroup) elements.compareNextGroup.disabled = compareGroupIndex >= groups.length - 1;
+  }
+  if (elements.compareKeepNext) elements.compareKeepNext.disabled = !keeper;
+  const trashTargets = keeper
+    ? compareState.group.filter((image) => image.key !== keeper.key && image.absolutePath)
+    : [];
+  if (elements.compareTrashRest) {
+    const canTrash = native.available() && trashTargets.length > 0;
+    elements.compareTrashRest.hidden = !canTrash;
+    elements.compareTrashRest.disabled = !canTrash;
+    elements.compareTrashRest.textContent = canTrash ? t('compareTrashRest')(trashTargets.length) : '';
+  }
+}
+
+function moveCompareGroup(delta) {
+  if (compareGroupIndex < 0) return;
+  const groups = duplicatesFilteredGroups;
+  const nextIndex = compareGroupIndex + delta;
+  if (nextIndex < 0 || nextIndex >= groups.length) return;
+  const nextGroup = groups[nextIndex];
+  openCompare(nextGroup, suggestedKeepKey(nextGroup) || nextGroup[0]?.key || null);
+}
+
+function advanceCompareAfter(handledGroup, oldIndex, removed) {
+  if (oldIndex < 0) {
+    if (elements.compareDialog.open) elements.compareDialog.close();
+    return;
+  }
+  const groups = duplicatesFilteredGroups;
+  const currentIndex = groups.indexOf(handledGroup);
+  let nextIndex;
+  if (currentIndex >= 0) nextIndex = currentIndex + 1;
+  else if (removed) nextIndex = oldIndex;
+  else nextIndex = oldIndex + 1;
+  if (nextIndex < 0 || nextIndex >= groups.length) {
+    if (elements.compareDialog.open) elements.compareDialog.close();
+    toast(t('compareFinished'));
+    return;
+  }
+  const nextGroup = groups[nextIndex];
+  openCompare(nextGroup, suggestedKeepKey(nextGroup) || nextGroup[0]?.key || null);
+}
+
+function keepCompareSelectionAndAdvance() {
+  const compareState = duplicatesState.compare;
+  if (!compareState) return;
+  const keeper = compareKeeperImage(compareState);
+  if (!keeper) return;
+  const handledGroup = compareState.group;
+  const oldIndex = compareGroupIndex;
+  keepOnly(keeper, handledGroup);
+  advanceCompareAfter(handledGroup, oldIndex, false);
+}
+
+async function trashCompareRest() {
+  const compareState = duplicatesState.compare;
+  if (!compareState || !native.available()) return;
+  const keeper = compareKeeperImage(compareState);
+  if (!keeper) return;
+  const group = compareState.group;
+  const targets = group.filter((image) => image.key !== keeper.key && image.absolutePath);
+  if (!targets.length) return;
+  const confirmed = await confirmAction(t('confirmTrash')(targets.length));
+  if (!confirmed) return;
+  const results = await native.trashFiles(targets.map((image) => image.absolutePath)).catch(() => null);
+  const succeeded = [];
+  let failed = 0;
+  if (!results) {
+    failed = targets.length;
+  } else {
+    targets.forEach((image, index) => {
+      if (results[index]) failed += 1;
+      else succeeded.push(image);
+    });
+  }
+  let changed = false;
+  if (state.hidden.delete(keeper.key)) changed = true;
+  for (const image of succeeded) {
+    if (state.hidden.delete(image.key)) changed = true;
+  }
+  duplicatesState.selected.clear();
+  const removedKeys = new Set(succeeded.map((image) => image.key));
+  const oldIndex = compareGroupIndex;
+  if (succeeded.length) {
+    if (changed) persistHiddenState();
+    pruneDuplicates(removedKeys);
+    await refreshSources([...new Set(succeeded.map((image) => image.directoryId))]);
+    toast(t('duplicatesTrashed')(succeeded.length));
+  } else if (changed) {
+    persistHiddenState();
+  }
+  if (failed) toast(t('duplicatesTrashFailed')(failed));
+  renderDuplicatesDialog();
+  if (succeeded.length) advanceCompareAfter(group, oldIndex, true);
+  else if (elements.compareDialog.open) renderCompare();
 }
 
 function closeCompare() {
   duplicatesState.compare = null;
   compareViewKey = '';
   compareDrag = null;
+  compareGroupIndex = -1;
   compareZoom = 1;
   comparePanX = 0;
   comparePanY = 0;
@@ -1560,6 +1737,8 @@ function closeCompare() {
   clearCompareUrls();
   elements.compareBody.replaceChildren();
   applyCompareView();
+  if (elements.compareNav) elements.compareNav.hidden = true;
+  if (elements.compareKeeperHint) elements.compareKeeperHint.textContent = '';
 }
 
 /* -------------------------------------------------- compare interactions -- */
@@ -1573,6 +1752,10 @@ if (compareActualButton) {
     if (actual) setCompareZoom(actual);
   };
 }
+if (elements.compareKeepNext) elements.compareKeepNext.onclick = keepCompareSelectionAndAdvance;
+if (elements.compareTrashRest) elements.compareTrashRest.onclick = trashCompareRest;
+if (elements.comparePrevGroup) elements.comparePrevGroup.onclick = () => moveCompareGroup(-1);
+if (elements.compareNextGroup) elements.compareNextGroup.onclick = () => moveCompareGroup(1);
 if (compareExpandButton) {
   compareExpandButton.onclick = () => {
     const expanded = elements.compareDialog.classList.toggle('is-expanded');
@@ -1708,9 +1891,14 @@ elements.duplicatesCompareButton.onclick = () => {
   if (selected.length >= 2) openCompare(selected, selected[0].key);
 };
 elements.duplicatesHideSelectedButton.onclick = () => {
-  if (!setHidden(selectedImages(), true)) return;
+  const selected = selectedImages();
+  if (!selected.length) return;
+  const snapshot = new Set(state.hidden);
+  const newlyHidden = selected.filter((image) => !state.hidden.has(image.key)).length;
+  if (!setHidden(selected, true)) return;
   duplicatesState.selected.clear();
   renderDuplicatesDialog();
+  if (newlyHidden) offerHiddenUndo(snapshot, t('duplicatesHiddenCount')(newlyHidden));
 };
 elements.duplicatesTrashButton.onclick = async () => {
   const targets = selectedImages().filter((image) => image.absolutePath);

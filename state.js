@@ -101,8 +101,15 @@ export const elements = {
   duplicatesHideSelectedButton: $('#duplicatesHideSelectedButton'),
   duplicatesTrashButton: $('#duplicatesTrashButton'),
   compareDialog: $('#compareDialog'),
+  compareNav: $('#compareNav'),
+  comparePrevGroup: $('#comparePrevGroup'),
+  compareNextGroup: $('#compareNextGroup'),
+  compareGroupPosition: $('#compareGroupPosition'),
   compareVerdict: $('#compareVerdict'),
   compareBody: $('#compareBody'),
+  compareKeeperHint: $('#compareKeeperHint'),
+  compareKeepNext: $('#compareKeepNext'),
+  compareTrashRest: $('#compareTrashRest'),
   confirmDialog: $('#confirmDialog'),
   confirmText: $('#confirmText'),
   confirmOk: $('#confirmOk'),
@@ -166,11 +173,26 @@ export function dropObjectUrlsFor(directoryId) {
 /** Caches resolved subdirectory handles for worker scans (no handles there). */
 export const subdirectoryHandles = new Map();
 
-export function toast(message) {
-  elements.toast.textContent = message;
-  elements.toast.classList.add('show');
+export function toast(message, action) {
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => elements.toast.classList.remove('show'), 2400);
+  elements.toast.replaceChildren();
+  const text = document.createElement('span');
+  text.textContent = message;
+  elements.toast.appendChild(text);
+  if (action?.label && typeof action.onClick === 'function') {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'toast-action';
+    button.textContent = action.label;
+    button.onclick = () => {
+      clearTimeout(toast.timer);
+      elements.toast.classList.remove('show');
+      action.onClick();
+    };
+    elements.toast.appendChild(button);
+  }
+  elements.toast.classList.add('show');
+  toast.timer = setTimeout(() => elements.toast.classList.remove('show'), action ? 6000 : 2400);
 }
 
 export function galleryName(gallery) {

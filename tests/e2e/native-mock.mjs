@@ -586,15 +586,17 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   assert.ok(duplicateCommands.includes('hash_files'), 'content hashing must run in Rust');
   assert.ok(duplicateCommands.includes('dhash_files'), 'perceptual hashing must run in Rust');
 
-  await exactGroup.locator('.duplicate-row', { hasText: 'dup-b.jpg' }).locator('.duplicate-toggle').click();
+  await exactGroup.locator('.duplicate-row', { hasText: 'dup-b.jpg' }).locator('.duplicate-check').check();
+  await page.locator('#duplicatesHideSelectedButton').click();
   await page.waitForTimeout(400);
   assert.equal(await page.locator('.photo-card').count(), beforeHidden - 1);
   await page.locator('#duplicatesRestoreButton').click();
   await page.waitForTimeout(400);
   assert.equal(await page.locator('.photo-card').count(), beforeHidden);
   await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
 
-  step('native: compare, keep-only and move-to-trash');
+  step('native: compare review, keep and trash');
   await page.locator('#duplicatesButton').click();
   await page.waitForSelector('#duplicatesDialog[open]');
   const nativeExact = page
@@ -633,41 +635,114 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
     '0px',
   );
 
+  step('native: review keeps the selected copy and advances');
+  assert.equal(await page.locator('#compareNav').isVisible(), true);
+  assert.equal(await page.locator('.compare-pane.is-keeper').count(), 1);
   const firstPane = page.locator('.compare-pane').first();
-  await firstPane.locator('.text-button', { hasText: '只保留这张' }).click();
+  const firstPaneName = (await firstPane.locator('.compare-name').textContent()) || '';
+  assert.ok((await page.locator('#compareKeeperHint').textContent())?.includes(firstPaneName));
+  const secondPane = page.locator('.compare-pane').nth(1);
+  const secondPaneName = (await secondPane.locator('.compare-name').textContent()) || '';
+  await secondPane.locator('.compare-picker').check();
+  assert.equal(await secondPane.evaluate((node) => node.classList.contains('is-keeper')), true);
+  assert.ok((await page.locator('#compareKeeperHint').textContent())?.includes(secondPaneName));
+  await page.locator('#compareKeepNext').click();
+  await page.waitForTimeout(500);
+  await page.evaluate(() => {
+    const compare = document.querySelector('#compareDialog');
+    if (compare.open) compare.close();
+  });
   await page.waitForTimeout(300);
   const hiddenRow = page
     .locator('.duplicate-group')
     .filter({ has: page.locator('.duplicate-group-head', { hasText: '完全相同' }) })
     .locator('.duplicate-row.is-hidden');
-  assert.equal(await hiddenRow.count(), 1, 'keep-only hides the other member');
-  await page.locator('#compareDialog [data-close="compareDialog"]').click();
-  await page.waitForTimeout(150);
-
-  // restore, then trash the second copy from the compare view
+  assert.equal(await hiddenRow.count(), 1, 'keep action hides the other member');
   await page.locator('#duplicatesRestoreButton').click();
-  await page.waitForTimeout(200);
+  await page.waitForTimeout(300);
+
+  step('native: compare review trashes the rest');
   await nativeExact.locator('.duplicate-group-compare').click();
   await page.waitForSelector('#compareDialog[open]');
   await page.waitForFunction(() => document.querySelectorAll('#compareBody .compare-pane').length === 2);
-  await page.locator('.compare-pane').nth(1).locator('.text-button.danger', { hasText: '移到回收站' }).click();
+  const compareTrash = page.locator('#compareTrashRest');
+  assert.equal(await compareTrash.isVisible(), true, 'native review can trash the other copies');
+  const trashCallsBeforeCompare = await page.evaluate(
+    () => window.__mockCalls.filter((call) => call.command === 'trash_files').length,
+  );
+  const scansBeforeCompare = await page.evaluate(
+    () => window.__mockCalls.filter((call) => call.command === 'scan_folder').length,
+  );
+  await compareTrash.click();
   await page.waitForSelector('#confirmDialog[open]');
   assert.match(await page.locator('#confirmText').textContent(), /移到回收站/);
   await page.locator('#confirmOk').click();
-  await page.waitForTimeout(800);
+  await page.waitForFunction(
+    (before) => window.__mockCalls.filter((call) => call.command === 'trash_files').length > before,
+    trashCallsBeforeCompare,
+    { timeout: 15000 },
+  );
+  await page.waitForFunction(
+    (before) => window.__mockCalls.filter((call) => call.command === 'scan_folder').length > before,
+    scansBeforeCompare,
+    { timeout: 15000 },
+  );
+  await page.waitForTimeout(500);
 
   const trashCalls = await page.evaluate(() =>
     window.__mockCalls.filter((call) => call.command === 'trash_files').map((call) => call.args.paths[0]),
   );
   assert.equal(trashCalls.length, 1);
   assert.match(trashCalls[0], /mock\/dups\/dup-[ab]\.jpg$/);
-  assert.equal(await page.locator('#compareDialog').evaluate((node) => node.open), false, 'the group is gone after trashing');
-  await page.keyboard.press('Escape');
-  await page.waitForTimeout(200);
+  await page.evaluate(() => {
+    const compare = document.querySelector('#compareDialog');
+    if (compare.open) compare.close();
+    const duplicates = document.querySelector('#duplicatesDialog');
+    if (duplicates.open) duplicates.close();
+  });
+  await page.waitForTimeout(300);
 
   step('native: batch keep-one moves every other copy to the trash');
+  await addDuplicateImages(page, { folderName: 'batchdups' });
+  await page.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('shiguang-db');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('sources', 'readwrite');
+      tx.objectStore('sources').put({
+        id: 'batchdups-dir',
+        galleryId: 'default',
+        kind: 'path',
+        name: 'batchdups',
+        path: '/mock/batchdups',
+        enabled: true,
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  });
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('.photo-card.is-loaded', { timeout: 30000 });
   await page.locator('#duplicatesButton').click();
   await page.waitForSelector('#duplicatesDialog[open]');
+  await page.locator('#duplicatesScanButton').click();
+  await page.waitForFunction(
+    () => {
+      const button = document.querySelector('#duplicatesScanButton');
+      const status = document.querySelector('#duplicatesStatus')?.textContent || '';
+      return button && !button.disabled && !status.includes('正在');
+    },
+    null,
+    { timeout: 60000 },
+  );
+  await page.locator('.duplicates-level-chip', { hasText: '完全相同' }).click();
+  await page.waitForFunction(() => {
+    const active = document.querySelector('.duplicates-level-chip.active');
+    return Boolean(active && (active.textContent || '').startsWith('完全相同'));
+  });
   await page.waitForFunction(() => document.querySelectorAll('#duplicatesList .duplicate-group').length > 0);
   const batchTrashButton = page.locator('#duplicatesKeepBestTrashButton');
   assert.equal(await batchTrashButton.isVisible(), true, 'the native build exposes batch trash');
@@ -693,8 +768,11 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   );
   await page.waitForTimeout(400);
   assert.match(await page.locator('#toast').textContent(), /回收站/);
-  await page.keyboard.press('Escape');
-  await page.waitForTimeout(200);
+  await page.evaluate(() => {
+    const duplicates = document.querySelector('#duplicatesDialog');
+    if (duplicates.open) duplicates.close();
+  });
+  await page.waitForTimeout(300);
 
   step('native: slideshow keeps advancing through images and restores fullscreen on close');
   await page.selectOption('#kindFilter', 'image');
