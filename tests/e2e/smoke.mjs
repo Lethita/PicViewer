@@ -525,4 +525,44 @@ export async function runSmoke(page, { log = console.log } = {}) {
     'the keep button should hide every other member of the group',
   );
   assert.equal(await page.locator('#duplicatesRestoreButton').isVisible(), true);
+
+  // ---------------------------------------------------------------- memory --
+  step('memory: off-screen cards release decoded thumbnails and reload on scroll back');
+  await seedGallery(page, { perFolder: 60, folderName: 'stress', id: 'stress-dir' });
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('.photo-card.is-loaded', { timeout: 30000 });
+  let rendered = 0;
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await page.waitForTimeout(120);
+    const count = await page.locator('.photo-card').count();
+    const loadingHidden = await page.locator('#loading').evaluate((node) => node.hidden);
+    if (count === rendered && loadingHidden) break;
+    rendered = count;
+  }
+  assert.ok(rendered >= 60, `expected the stress folder cards to render, got ${rendered}`);
+  await page.waitForTimeout(400);
+  const releasedCards = await page.evaluate(
+    () =>
+      [...document.querySelectorAll('.photo-card')].filter(
+        (card) => card.dataset.previewState === 'released' && !card.querySelector('img')?.getAttribute('src'),
+      ).length,
+  );
+  assert.ok(releasedCards > 0, 'cards far above the viewport must release their decoded thumbnail');
+
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.waitForFunction(
+    () => {
+      const cards = [...document.querySelectorAll('.photo-card')];
+      return (
+        cards.length > 5 &&
+        cards.slice(0, 5).every((card) => {
+          const image = card.querySelector('img');
+          return card.dataset.previewState === 'loaded' && card.classList.contains('is-loaded') && Boolean(image?.getAttribute('src'));
+        })
+      );
+    },
+    null,
+    { timeout: 20000 },
+  );
 }

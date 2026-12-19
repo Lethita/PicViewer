@@ -182,6 +182,8 @@ export let videoPosterUnavailable = false;
 
 export const coverUrls = new Map();
 
+export const COVER_URL_LIMIT = 200;
+
 export async function requestVideoPoster(path, width) {
   if (videoPosterUnavailable) return null;
   try {
@@ -195,11 +197,22 @@ export async function requestVideoPoster(path, width) {
 /** Persistent URL for an inline <video> cover (browser build creates a blob URL). */
 export async function coverUrlFor(image) {
   if (image.absolutePath) return `${native.fileUrl(image.absolutePath)}#t=0.1`;
-  if (coverUrls.has(image.cacheKey)) return `${coverUrls.get(image.cacheKey)}#t=0.1`;
+  if (coverUrls.has(image.cacheKey)) {
+    // Touch the entry so the LRU cap below evicts the oldest videos first.
+    const existing = coverUrls.get(image.cacheKey);
+    coverUrls.delete(image.cacheKey);
+    coverUrls.set(image.cacheKey, existing);
+    return `${existing}#t=0.1`;
+  }
   const file = await fileFor(image).catch(() => null);
   if (!file) return null;
   const url = URL.createObjectURL(file);
   coverUrls.set(image.cacheKey, url);
+  while (coverUrls.size > COVER_URL_LIMIT) {
+    const [oldestKey, oldestUrl] = coverUrls.entries().next().value;
+    coverUrls.delete(oldestKey);
+    URL.revokeObjectURL(oldestUrl);
+  }
   return `${url}#t=0.1`;
 }
 

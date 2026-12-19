@@ -671,6 +671,8 @@ export function createDuplicateRow(image, group) {
   glyph.textContent = image.kind === 'video' ? '\u25B6' : '\u25A1';
   const img = document.createElement('img');
   img.alt = '';
+  img.loading = 'lazy';
+  img.decoding = 'async';
   img.addEventListener('load', () => {
     glyph.hidden = true;
   });
@@ -1067,6 +1069,8 @@ export async function renderCompare() {
     media.className = 'compare-media';
     const img = document.createElement('img');
     img.alt = image.name;
+    img.loading = 'lazy';
+    img.decoding = 'async';
     img.draggable = false;
     media.appendChild(img);
     img.addEventListener('load', () => {
@@ -1295,3 +1299,8 @@ elements.duplicatesTrashButton.onclick = async () => {
   renderDuplicatesDialog();
 };
 elements.compareDialog.addEventListener('close', closeCompare);
+elements.duplicatesDialog.addEventListener('close', () => {
+  // The groups live in duplicatesState; releasing the row DOM frees the
+  // decoded thumbnails while the dialog is closed.
+  elements.duplicatesList.replaceChildren();
+});

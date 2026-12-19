@@ -215,6 +215,9 @@ export function applyView() {
   state.renderVersion += 1;
   state.renderPending = false;
   state.previewQueue.length = 0;
+  // Old cards are about to leave the DOM; stop observing them so the observer
+  // never keeps detached nodes (and their image data) alive.
+  cardObserver.disconnect();
   elements.gallery.replaceChildren();
   elements.loading.hidden = state.shuffled.length === 0;
   syncViewControls();
@@ -590,6 +593,67 @@ export function renderDirectories() {
 /* -------------------------------------------------------------------------- */
 /* masonry gallery                                                            */
 
+/**
+ * Cards far outside the viewport keep their DOM slot (so the masonry layout
+ * and scroll height stay intact) but drop their decoded thumbnail. Chromium
+ * keeps the decoded bitmap alive for every <img> that still has a source; a
+ * long session over a large library would otherwise accumulate gigabytes of
+ * decoded images even though the blob URL cache is bounded. The observer
+ * reloads a card through the preview queue when it scrolls back near view.
+ */
+export const CARD_RELEASE_MARGIN = 1200;
+
+export function releaseRenderedCard(card) {
+  if (!card?.isConnected || card.dataset.previewState !== 'loaded') return false;
+  const img = card.querySelector('img');
+  if (img) img.removeAttribute('src');
+  for (const cover of card.querySelectorAll('video.video-cover')) {
+    try {
+      cover.pause();
+    } catch {
+      /* a cover that was never playing */
+    }
+    cover.removeAttribute('src');
+    cover.load?.();
+    cover.remove();
+  }
+  card.classList.remove('is-loaded', 'has-cover');
+  card.dataset.previewState = 'released';
+  return true;
+}
+
+/** Releases a card whose preview task just finished while it was off-screen. */
+export function maybeReleaseOffscreenCard(card) {
+  if (!card?.isConnected || card.dataset.previewState !== 'loaded') return;
+  const rect = card.getBoundingClientRect();
+  if (rect.bottom < -CARD_RELEASE_MARGIN || rect.top > window.innerHeight + CARD_RELEASE_MARGIN) {
+    releaseRenderedCard(card);
+  }
+}
+
+export function queueCardPreview(card) {
+  if (!card?.isConnected || card.dataset.previewState !== 'released') return;
+  const image = state.shuffled[Number(card.dataset.index)];
+  if (!image) return;
+  card.dataset.previewState = 'queued';
+  queuePreview({ image, card, version: state.renderVersion, width: thumbnailWidth() });
+}
+
+const cardObserver = new IntersectionObserver(
+  (entries) => {
+    for (const entry of entries) {
+      const card = entry.target;
+      if (!card.isConnected) {
+        cardObserver.unobserve(card);
+        continue;
+      }
+      if (entry.isIntersecting) queueCardPreview(card);
+      else releaseRenderedCard(card);
+    }
+  },
+  { rootMargin: `${CARD_RELEASE_MARGIN}px 0px` },
+);
+
 export function createCard(image, index) {
   const isVideo = image.kind === 'video';
   const card = document.createElement('button');
@@ -633,6 +697,7 @@ export function createCard(image, index) {
     state.lastFocusedCard = card;
     openLightbox(index);
   });
+  cardObserver.observe(card);
   return card;
 }
 
@@ -719,6 +784,7 @@ export function renderMore() {
       const column = shortestColumn(columns);
       column.appendChild(card);
       column.dataset.height = String(Number(column.dataset.height || 0) + DEFAULT_CARD_HEIGHT);
+      card.dataset.previewState = 'queued';
       queuePreview({ image, card, version, width });
     }
     state.visible = end;
@@ -773,10 +839,14 @@ export function queuePreview(task) {
 export function pumpPreviewQueue() {
   while (state.previewWorkers < THUMBNAIL_CONCURRENCY && state.previewQueue.length) {
     const task = state.previewQueue.shift();
+    if (task.card?.isConnected) task.card.dataset.previewState = 'loading';
     state.previewWorkers += 1;
     loadPreview(task)
       .catch(() => {})
       .finally(() => {
+        const card = task.card;
+        if (card?.dataset.previewState === 'loading') card.dataset.previewState = 'loaded';
+        maybeReleaseOffscreenCard(card);
         state.previewWorkers -= 1;
         pumpPreviewQueue();
       });
@@ -799,7 +869,14 @@ export function paintCard(image, card, version, url) {
     },
     { once: true },
   );
-  img.addEventListener('error', () => card.remove(), { once: true });
+  img.addEventListener(
+    'error',
+    () => {
+      cardObserver.unobserve(card);
+      card.remove();
+    },
+    { once: true },
+  );
   img.src = url;
 }
 
