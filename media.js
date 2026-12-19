@@ -51,6 +51,51 @@ export async function resolveFileHandle(directoryId, rootHandle, relativePath) {
   return directory.getFileHandle(fileName);
 }
 
+const handleWritePermissions = new WeakMap();
+
+/** Asks once for read-write access on a browser folder handle. */
+export function ensureHandleWritable(handle) {
+  if (!handle || typeof handle.requestPermission !== 'function') return Promise.resolve(true);
+  let pending = handleWritePermissions.get(handle);
+  if (!pending) {
+    pending = handle
+      .requestPermission({ mode: 'readwrite' })
+      .then((permission) => {
+        const granted = permission === 'granted';
+        if (!granted) handleWritePermissions.delete(handle);
+        return granted;
+      })
+      .catch(() => {
+        handleWritePermissions.delete(handle);
+        return false;
+      });
+    handleWritePermissions.set(handle, pending);
+  }
+  return pending;
+}
+
+/**
+ * Permanently removes a file from a browser folder handle. The File System
+ * Access API has no recycle bin, so callers must warn before calling this.
+ */
+export async function removeFileByHandle(directory, relativePath) {
+  const root = directory?.handle;
+  if (!root) throw new Error('missing directory handle');
+  if (!(await ensureHandleWritable(root))) throw new Error('write permission denied');
+  const parts = relativePath.split('/').filter(Boolean);
+  const name = parts.pop();
+  if (!name) throw new Error('invalid relative path');
+  let folder = root;
+  for (const part of parts) folder = await folder.getDirectoryHandle(part);
+  const fileHandle = await folder.getFileHandle(name);
+  if (typeof fileHandle.remove === 'function') {
+    await fileHandle.remove();
+    return;
+  }
+  if (typeof folder.removeEntry !== 'function') throw new Error('delete unsupported');
+  await folder.removeEntry(name);
+}
+
 export async function fileFor(image) {
   if (image.file) return image.file;
   if (!image.handle) {

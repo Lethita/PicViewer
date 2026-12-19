@@ -1,8 +1,8 @@
-// Duplicate detection across galleries, compare view and file disposition.
+// Duplicate detection within the active gallery, compare view and file disposition.
 
-import { confirmAction, directoryMap, elements, galleryName, imageCache, objectUrlFor, objectUrls, rememberObjectUrl, state, t, toast } from './state.js';
+import { confirmAction, directoryMap, elements, imageCache, objectUrlFor, objectUrls, rememberObjectUrl, state, t, toast } from './state.js';
 import { dbGet, dbPut, getThumbnail, loadSources, pruneFingerprints, putThumbnail, writeCachedIndex } from './db.js';
-import { buildImages, dhashOfBlob, dhashOfFile, fileFor, fullHashOfFile, makeThumbnail, quickHashOfFile } from './media.js';
+import { buildImages, dhashOfBlob, dhashOfFile, fileFor, fullHashOfFile, makeThumbnail, quickHashOfFile, removeFileByHandle } from './media.js';
 import { collectImages, readIndexedImages, refreshSources, renderShell, scanDirectory, setImages } from './gallery.js';
 import { formatBytes, groupExactDuplicates, groupSimilarImages, hammingDistanceHex, maxHammingDistance, sameImageSet, similarityLevelForDistance, sizeCollisions, thumbKeyFor } from './shared.js';
 import * as native from './native.js';
@@ -11,6 +11,7 @@ export const duplicatesState = {
   running: false,
   cancelled: false,
   scanned: false,
+  galleryId: null,
   exactGroups: [],
   similarGroups: [],
   selected: new Set(),
@@ -303,28 +304,17 @@ function nativePathKey(path) {
 /** Directory ids whose images were read by the latest `collectLibraryImages`. */
 let lastCollectedDirectoryIds = [];
 
-/**
- * Images from every gallery: duplicate detection is library-wide, so a copy in
- * gallery A is still found when the same picture lives in gallery B.
- */
+/** Images from the active gallery only; other galleries never enter the scan. */
 export async function collectLibraryImages(onProgress) {
   lastCollectedDirectoryIds = [];
   let sources = [];
   try {
-    sources = (await loadSources()).filter((source) => source.enabled !== false);
+    sources = (await loadSources()).filter(
+      (source) => source.enabled !== false && source.galleryId === state.activeGallery,
+    );
   } catch {
     sources = [];
   }
-  // Prefer the active gallery's source when the same physical folder is linked
-  // from several galleries. The retained source's directory id is what image
-  // keys are built from, so hiding or trashing a row must match the cards the
-  // user is currently looking at (and their gallery label).
-  sources.sort((left, right) => {
-    const leftActive = left.galleryId === state.activeGallery ? 0 : 1;
-    const rightActive = right.galleryId === state.activeGallery ? 0 : 1;
-    return leftActive - rightActive;
-  });
-  const galleryNames = new Map(state.galleries.map((gallery) => [gallery.id, galleryName(gallery)]));
   const collected = [];
   const seen = new Set();
   const collectedDirectoryIds = [];
@@ -342,10 +332,9 @@ export async function collectLibraryImages(onProgress) {
     if (duplicatesState.cancelled) break;
     reportProgress();
 
-    // The same folder can be linked from several galleries; each link is its
-    // own source with its own directory id, so its cache keys would differ.
-    // Skipping the duplicate source prevents one physical file from being
-    // reported as a duplicate of itself.
+    // The same folder can be linked twice inside one gallery; the duplicate
+    // source is skipped so one physical file is not reported as its own
+    // duplicate.
     const nativeKey = source.kind === 'path' && source.path ? nativePathKey(source.path) : '';
     if (nativeKey) {
       if (seenNativePaths.has(nativeKey)) {
@@ -405,7 +394,6 @@ export async function collectLibraryImages(onProgress) {
       collected.push({
         ...image,
         galleryId: source.galleryId,
-        galleryName: galleryNames.get(source.galleryId) || source.galleryId,
       });
     }
     processed += 1;
@@ -497,33 +485,82 @@ export function pruneDuplicates(removedKeys) {
   }
 }
 
-export async function trashImages(images) {
-  const targets = images.filter((image) => image.absolutePath);
-  if (!targets.length) return;
-  const confirmed = await confirmAction(t('confirmTrash')(targets.length));
-  if (!confirmed) return;
+function disposalKind(image) {
+  if (image.absolutePath && native.available()) return 'trash';
+  const source = directoryMap.get(image.directoryId);
+  return source?.handle || image.handle ? 'delete' : null;
+}
 
-  const results = await native.trashFiles(targets.map((image) => image.absolutePath)).catch(() => null);
-  const succeeded = [];
-  let failed = 0;
-  if (!results) {
-    failed = targets.length;
-  } else {
-    targets.forEach((image, index) => {
-      if (results[index]) failed += 1;
-      else succeeded.push(image);
-    });
+function disposalPlan(images) {
+  const targets = images.filter((image) => disposalKind(image));
+  let trash = 0;
+  let remove = 0;
+  for (const image of targets) {
+    if (disposalKind(image) === 'trash') trash += 1;
+    else remove += 1;
   }
+  return { targets, trash, remove };
+}
 
-  if (succeeded.length) {
-    const removedKeys = new Set(succeeded.map((image) => image.key));
-    for (const image of succeeded) state.hidden.delete(image.key);
+function confirmDisposal({ trash, remove }) {
+  if (remove > 0 && trash > 0) return confirmAction(t('confirmMixedDelete')(trash, remove));
+  if (remove > 0) return confirmAction(t('confirmPermanentDelete')(remove));
+  return confirmAction(t('confirmTrash')(trash));
+}
+
+async function disposeImages(targets) {
+  const trash = targets.filter((image) => disposalKind(image) === 'trash');
+  const remove = targets.filter((image) => disposalKind(image) === 'delete');
+  const succeeded = [];
+  let trashFailed = 0;
+  let deleteFailed = 0;
+  if (trash.length) {
+    const results = await native.trashFiles(trash.map((image) => image.absolutePath)).catch(() => null);
+    if (!results) {
+      trashFailed += trash.length;
+    } else {
+      trash.forEach((image, index) => {
+        if (results[index]) trashFailed += 1;
+        else succeeded.push(image);
+      });
+    }
+  }
+  for (const image of remove) {
+    const source = directoryMap.get(image.directoryId);
+    try {
+      await removeFileByHandle(source, image.relativePath);
+      succeeded.push(image);
+    } catch {
+      deleteFailed += 1;
+    }
+  }
+  return { succeeded, trashFailed, deleteFailed };
+}
+
+function toastDisposal({ succeeded, trashFailed, deleteFailed }) {
+  const trashed = succeeded.filter((image) => disposalKind(image) === 'trash').length;
+  const deleted = succeeded.filter((image) => disposalKind(image) === 'delete').length;
+  if (trashed && deleted) toast(t('duplicatesTrashedAndDeleted')(trashed, deleted));
+  else if (deleted) toast(t('duplicatesDeleted')(deleted));
+  else if (trashed) toast(t('duplicatesTrashed')(trashed));
+  if (deleteFailed) toast(t('duplicatesDeleteFailed')(deleteFailed));
+  else if (trashFailed) toast(t('duplicatesTrashFailed')(trashFailed));
+}
+
+export async function trashImages(images) {
+  const plan = disposalPlan(images);
+  if (!plan.targets.length) return;
+  const confirmed = await confirmDisposal(plan);
+  if (!confirmed) return;
+  const result = await disposeImages(plan.targets);
+  if (result.succeeded.length) {
+    const removedKeys = new Set(result.succeeded.map((image) => image.key));
+    for (const image of result.succeeded) state.hidden.delete(image.key);
     persistHiddenState();
     pruneDuplicates(removedKeys);
-    await refreshSources([...new Set(succeeded.map((image) => image.directoryId))]);
-    toast(t('duplicatesTrashed')(succeeded.length));
+    await refreshSources([...new Set(result.succeeded.map((image) => image.directoryId))]);
   }
-  if (failed) toast(t('duplicatesTrashFailed')(failed));
+  toastDisposal(result);
   renderDuplicatesDialog();
   if (elements.compareDialog.open) renderCompare();
 }
@@ -558,15 +595,17 @@ async function pruneLibraryFingerprints(library, directoryIds) {
 
 export async function scanDuplicates() {
   if (duplicatesState.running) return;
+  const scanGalleryId = state.activeGallery;
+  duplicatesState.galleryId = scanGalleryId;
   duplicatesState.running = true;
   duplicatesState.cancelled = false;
-    duplicatesState.scanned = false;
-    duplicatesState.exactGroups = [];
-    duplicatesState.similarGroups = [];
-    duplicatesState.levelFilter = 'all';
-    duplicatesFilteredGroups = [];
-    duplicatesRenderedGroups = 0;
-    renderDuplicatesDialog();
+  duplicatesState.scanned = false;
+  duplicatesState.exactGroups = [];
+  duplicatesState.similarGroups = [];
+  duplicatesState.levelFilter = 'all';
+  duplicatesFilteredGroups = [];
+  duplicatesRenderedGroups = 0;
+  renderDuplicatesDialog();
   setDuplicatesStatus(t('duplicatesScanning'));
 
   try {
@@ -574,12 +613,12 @@ export async function scanDuplicates() {
     const library = await collectLibraryImages((done, total, images) => {
       setDuplicatesStatus(t('duplicatesPreparing')(done, total, images));
     });
-    if (duplicatesState.cancelled) return;
+    if (duplicatesState.cancelled || state.activeGallery !== scanGalleryId) return;
 
     // Fingerprints of edited or deleted files can never be hit again: drop the
     // stale rows for the folders that were just read (storage + memory).
     await pruneLibraryFingerprints(library, lastCollectedDirectoryIds);
-    if (duplicatesState.cancelled) return;
+    if (duplicatesState.cancelled || state.activeGallery !== scanGalleryId) return;
 
     const images = library.filter((image) => !state.hidden.has(image.key));
 
@@ -677,6 +716,7 @@ export async function scanDuplicates() {
       });
 
     if (duplicatesState.cancelled) return;
+    if (duplicatesState.cancelled || state.activeGallery !== scanGalleryId) return;
     duplicatesState.exactGroups = exactGroups;
     duplicatesState.similarGroups = similarGroups;
     duplicatesState.scanned = true;
@@ -837,10 +877,9 @@ export function createDuplicateRow(image, group) {
   }
   const detail = document.createElement('div');
   detail.className = 'duplicate-detail';
-  const galleryLabel = image.galleryName ? `${image.galleryName} · ` : '';
   const record = fingerprintCache.get(image.cacheKey) || {};
   const dimensions = record.width > 0 && record.height > 0 ? `${record.width}×${record.height} · ` : '';
-  detail.textContent = `${galleryLabel}${image.path} · ${dimensions}${formatBytes(image.size || 0)}`;
+  detail.textContent = `${image.path} · ${dimensions}${formatBytes(image.size || 0)}`;
   info.append(titleRow, detail);
 
   row.append(check, thumb, info);
@@ -856,9 +895,12 @@ export function renderDuplicatesActions() {
   elements.duplicatesCompareButton.textContent = t('duplicatesCompareSelected')(selected.length);
   elements.duplicatesHideSelectedButton.hidden = duplicatesState.running || selected.length === 0;
   elements.duplicatesHideSelectedButton.textContent = t('duplicatesHideSelected')(selected.length);
-  const trashable = selected.filter((image) => image.absolutePath);
-  elements.duplicatesTrashButton.hidden = duplicatesState.running || trashable.length === 0;
-  elements.duplicatesTrashButton.textContent = t('duplicatesTrashSelected')(trashable.length);
+  const disposable = selected.filter((image) => disposalKind(image));
+  const permanent = disposable.some((image) => disposalKind(image) === 'delete');
+  elements.duplicatesTrashButton.hidden = duplicatesState.running || disposable.length === 0;
+  elements.duplicatesTrashButton.textContent = permanent
+    ? t('duplicatesDeleteSelected')(disposable.length)
+    : t('duplicatesTrashSelected')(disposable.length);
   renderDuplicatesBatchControls();
 }
 
@@ -886,10 +928,23 @@ function renderDuplicatesBatchControls() {
   keepBest.disabled = hideable === 0;
   keepBest.dataset.hideable = String(hideable);
   if (keepBestTrash) {
-    const canTrash = native.available();
-    keepBestTrash.hidden = !canTrash;
-    keepBestTrash.textContent = t('duplicatesKeepBestTrashAll')(duplicatesFilteredGroups.length);
-    keepBestTrash.disabled = hideable === 0;
+    let canDispose = false;
+    let permanent = false;
+    for (const group of duplicatesFilteredGroups) {
+      const bestKey = keeperKeyForGroup(group);
+      for (const image of group) {
+        if (image.key === bestKey) continue;
+        const kind = disposalKind(image);
+        if (!kind) continue;
+        canDispose = true;
+        if (kind === 'delete') permanent = true;
+      }
+    }
+    keepBestTrash.hidden = !canDispose;
+    keepBestTrash.disabled = !canDispose || hideable === 0;
+    keepBestTrash.textContent = permanent
+      ? t('duplicatesKeepBestDeleteAll')(duplicatesFilteredGroups.length)
+      : t('duplicatesKeepBestTrashAll')(duplicatesFilteredGroups.length);
   }
 }
 
@@ -962,7 +1017,6 @@ async function keepOnePerFilteredGroup() {
 }
 
 async function keepOnePerFilteredGroupAndTrash() {
-  if (!native.available()) return;
   const groups = duplicatesFilteredGroups.filter((group) => group.length > 1);
   if (!groups.length) return;
   const targets = [];
@@ -974,28 +1028,19 @@ async function keepOnePerFilteredGroupAndTrash() {
     keepers.push(bestKey);
     for (const image of group) {
       if (image.key === bestKey) continue;
-      if (image.absolutePath) targets.push(image);
+      if (disposalKind(image)) targets.push(image);
       else fallbackHides.push(image);
     }
   }
   if (!targets.length) {
-    // Handle-backed images have no file path; degrade to the hide-only batch.
     if (fallbackHides.length) keepOnePerFilteredGroup();
     return;
   }
-  const confirmed = await confirmAction(t('confirmKeepBestTrashBatch')(targets.length));
+  const plan = disposalPlan(targets);
+  const confirmed = await confirmDisposal(plan);
   if (!confirmed) return;
-  const results = await native.trashFiles(targets.map((image) => image.absolutePath)).catch(() => null);
-  const succeeded = [];
-  let failed = 0;
-  if (!results) {
-    failed = targets.length;
-  } else {
-    targets.forEach((image, index) => {
-      if (results[index]) failed += 1;
-      else succeeded.push(image);
-    });
-  }
+  const result = await disposeImages(plan.targets);
+  const succeeded = result.succeeded;
   let changed = false;
   for (const key of keepers) {
     if (state.hidden.delete(key)) changed = true;
@@ -1010,16 +1055,14 @@ async function keepOnePerFilteredGroupAndTrash() {
     }
   }
   duplicatesState.selected.clear();
-  const removedKeys = new Set(succeeded.map((image) => image.key));
-  if (removedKeys.size) {
+  if (succeeded.length) {
     if (changed) persistHiddenState();
-    pruneDuplicates(removedKeys);
+    pruneDuplicates(new Set(succeeded.map((image) => image.key)));
     await refreshSources([...new Set(succeeded.map((image) => image.directoryId))]);
-    toast(t('duplicatesTrashed')(succeeded.length));
   } else if (changed) {
     persistHiddenState();
   }
-  if (failed) toast(t('duplicatesTrashFailed')(failed));
+  toastDisposal(result);
   renderDuplicatesDialog();
   if (elements.compareDialog.open) renderCompare();
 }
@@ -1052,8 +1095,26 @@ function renderScanningPlaceholder() {
   elements.duplicatesList.appendChild(wrapper);
 }
 
+function resetDuplicatesForGalleryChange() {
+  duplicatesState.scanned = false;
+  duplicatesState.cancelled = false;
+  duplicatesState.exactGroups = [];
+  duplicatesState.similarGroups = [];
+  duplicatesState.selected.clear();
+  duplicatesState.compare = null;
+  duplicatesState.levelFilter = 'all';
+  duplicatesState.status = '';
+  duplicatesState.galleryId = state.activeGallery;
+  duplicatesFilteredGroups = [];
+  duplicatesRenderedGroups = 0;
+  if (elements.compareDialog.open) elements.compareDialog.close();
+}
+
 export function renderDuplicatesDialog() {
   if (!elements.duplicatesList) return;
+  if (!duplicatesState.running && duplicatesState.galleryId && duplicatesState.galleryId !== state.activeGallery) {
+    resetDuplicatesForGalleryChange();
+  }
   elements.duplicatesScanButton.disabled = duplicatesState.running;
   elements.duplicatesScanButton.hidden = duplicatesState.running;
   elements.duplicatesScanButton.textContent = duplicatesState.scanned ? t('duplicatesRescan') : t('duplicatesScan');
@@ -1609,7 +1670,7 @@ export async function renderCompare() {
 
     const record = fingerprintCache.get(image.cacheKey) || {};
     const dimensions = record.width > 0 && record.height > 0 ? `${record.width}×${record.height} · ` : '';
-    const baseMeta = `${image.galleryName ? `${image.galleryName} · ` : ''}${image.path}\n${dimensions}${formatBytes(image.size || 0)}`;
+    const baseMeta = `${image.path}\n${dimensions}${formatBytes(image.size || 0)}`;
     const meta = document.createElement('div');
     meta.className = 'compare-meta';
     meta.dataset.compareInfo = baseMeta;
@@ -1682,12 +1743,17 @@ function updateCompareReviewControls() {
     elements.compareKeepNext.textContent =
       others.length > 0 ? t('compareHideRestNext')(others.length) : t('compareNextGroup');
   }
-  const trashTargets = others.filter((image) => image.absolutePath);
+  const disposable = others.filter((image) => disposalKind(image));
+  const permanent = disposable.some((image) => disposalKind(image) === 'delete');
   if (elements.compareTrashRest) {
-    const canTrash = native.available() && keepCount > 0 && trashTargets.length > 0;
-    elements.compareTrashRest.hidden = !canTrash;
-    elements.compareTrashRest.disabled = !canTrash;
-    elements.compareTrashRest.textContent = canTrash ? t('compareTrashRest')(trashTargets.length) : '';
+    const canDispose = keepCount > 0 && disposable.length > 0;
+    elements.compareTrashRest.hidden = !canDispose;
+    elements.compareTrashRest.disabled = !canDispose;
+    elements.compareTrashRest.textContent = canDispose
+      ? permanent
+        ? t('compareDeleteRest')(disposable.length)
+        : t('compareTrashRest')(disposable.length)
+      : '';
   }
 }
 
@@ -1745,31 +1811,23 @@ function keepCompareSelectionAndAdvance() {
 
 async function trashCompareRest() {
   const compareState = duplicatesState.compare;
-  if (!compareState || !native.available()) return;
+  if (!compareState) return;
   const keepers = compareKeepImages(compareState);
   if (!keepers.length) return;
   const keepSet = new Set(keepers.map((image) => image.key));
   const group = compareState.group;
   const others = group.filter((image) => !keepSet.has(image.key));
-  const targets = others.filter((image) => image.absolutePath);
-  const fallbackHides = others.filter((image) => !image.absolutePath);
+  const targets = others.filter((image) => disposalKind(image));
+  const fallbackHides = others.filter((image) => !disposalKind(image));
   if (!targets.length) {
     if (fallbackHides.length) keepCompareSelectionAndAdvance();
     return;
   }
-  const confirmed = await confirmAction(t('confirmTrash')(targets.length));
+  const plan = disposalPlan(targets);
+  const confirmed = await confirmDisposal(plan);
   if (!confirmed) return;
-  const results = await native.trashFiles(targets.map((image) => image.absolutePath)).catch(() => null);
-  const succeeded = [];
-  let failed = 0;
-  if (!results) {
-    failed = targets.length;
-  } else {
-    targets.forEach((image, index) => {
-      if (results[index]) failed += 1;
-      else succeeded.push(image);
-    });
-  }
+  const result = await disposeImages(plan.targets);
+  const succeeded = result.succeeded;
   let changed = false;
   for (const image of keepers) {
     if (state.hidden.delete(image.key)) changed = true;
@@ -1784,17 +1842,15 @@ async function trashCompareRest() {
     }
   }
   duplicatesState.selected.clear();
-  const removedKeys = new Set(succeeded.map((image) => image.key));
   const oldIndex = compareGroupIndex;
   if (succeeded.length) {
     if (changed) persistHiddenState();
-    pruneDuplicates(removedKeys);
+    pruneDuplicates(new Set(succeeded.map((image) => image.key)));
     await refreshSources([...new Set(succeeded.map((image) => image.directoryId))]);
-    toast(t('duplicatesTrashed')(succeeded.length));
   } else if (changed) {
     persistHiddenState();
   }
-  if (failed) toast(t('duplicatesTrashFailed')(failed));
+  toastDisposal(result);
   renderDuplicatesDialog();
   if (succeeded.length) advanceCompareAfter(group, oldIndex, true);
   else if (elements.compareDialog.open) renderCompare();
@@ -1979,7 +2035,7 @@ elements.duplicatesHideSelectedButton.onclick = () => {
   if (newlyHidden) offerHiddenUndo(snapshot, t('duplicatesHiddenCount')(newlyHidden));
 };
 elements.duplicatesTrashButton.onclick = async () => {
-  const targets = selectedImages().filter((image) => image.absolutePath);
+  const targets = selectedImages().filter((image) => disposalKind(image));
   if (!targets.length) return;
   await trashImages(targets);
   renderDuplicatesDialog();

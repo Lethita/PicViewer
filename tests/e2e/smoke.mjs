@@ -430,7 +430,7 @@ export async function runSmoke(page, { log = console.log } = {}) {
   await page.waitForTimeout(300);
   assert.equal(await page.locator('#slideshowButton').evaluate((node) => node.classList.contains('active')), false);
 
-  // ------------------------------------------- duplicates: all galleries --
+  // ------------------------------------------- duplicates: active gallery --
   step('duplicates: the same physical folder linked twice is not reported as a duplicate');
   await addCrossGallerySource(page, { galleryId: 'other-gallery', name: 'Other' });
   await page.reload({ waitUntil: 'load' });
@@ -451,17 +451,12 @@ export async function runSmoke(page, { log = console.log } = {}) {
   assert.equal(
     await sameFolderGroup.locator('.duplicate-row').count(),
     2,
-    'the same physical folder linked to two galleries must not report each file as its own duplicate',
-  );
-  assert.equal(
-    await sameFolderGroup.locator('.duplicate-row', { hasText: 'Other' }).count(),
-    0,
-    'the duplicate gallery source is skipped',
+    'only the active gallery contributes rows to the duplicate scan',
   );
   await page.keyboard.press('Escape');
   await page.waitForTimeout(200);
 
-  step('duplicates: the scan covers every gallery and compares groups');
+  step('duplicates: copies in another gallery are not mixed into the scan');
   await addDuplicateImages(page, { folderName: 'other-copy' });
   await addCrossGallerySource(page, { galleryId: 'other-gallery', name: 'Other', folderName: 'other-copy' });
   await page.reload({ waitUntil: 'load' });
@@ -481,19 +476,16 @@ export async function runSmoke(page, { log = console.log } = {}) {
   assert.equal(await crossGroup.count(), 1);
   assert.equal(
     await crossGroup.locator('.duplicate-row').count(),
-    4,
-    'copies in two different physical galleries form one group of four',
-  );
-  assert.ok(
-    (await crossGroup.locator('.duplicate-row', { hasText: 'Other' }).count()) >= 2,
-    'rows show which gallery they belong to',
+    2,
+    'a duplicated folder linked to another gallery must not add rows to the active gallery scan',
   );
 
   await crossGroup.locator('.duplicate-group-compare').click();
   await page.waitForSelector('#compareDialog[open]');
-  await page.waitForFunction(() => document.querySelectorAll('#compareBody .compare-pane').length === 4);
+  await page.waitForFunction(() => document.querySelectorAll('#compareBody .compare-pane').length === 2);
   assert.match(await page.locator('#compareVerdict').textContent(), /内容完全一致/);
-  assert.equal(await page.locator('#compareTrashRest').isVisible(), false, 'the browser build cannot delete files');
+  assert.equal(await page.locator('#compareTrashRest').isVisible(), true, 'handle-backed folders can delete copies');
+  assert.match(await page.locator('#compareTrashRest').textContent(), /删除其余（1）并下一组/);
   assert.equal(await page.locator('#compareNav').isVisible(), true);
   await page.keyboard.press('Escape');
   await page.waitForTimeout(200);
@@ -642,9 +634,10 @@ export async function runSmoke(page, { log = console.log } = {}) {
   assert.match(levelChips[1], /^完全相同 \d+$/);
   assert.equal(
     await page.locator('#duplicatesKeepBestTrashButton').isVisible(),
-    false,
-    'the browser build cannot move files to the trash',
+    true,
+    'handle-backed folders expose batch delete',
   );
+  assert.match(await page.locator('#duplicatesKeepBestTrashButton').textContent(), /每组保留一张并删除其余/);
   const similarLevelLabel = await page.evaluate(() => {
     const chip = [...document.querySelectorAll('.duplicates-level-chip')].find((button) => {
       const text = button.textContent || '';
@@ -751,4 +744,20 @@ export async function runSmoke(page, { log = console.log } = {}) {
   const hiddenAfter = await page.locator('#duplicatesList .duplicate-row.is-hidden').count();
   assert.ok(hiddenAfter > hiddenBefore, 'batch keep should hide the other copies');
   assert.equal(await page.locator('#duplicatesRestoreButton').isVisible(), true);
+
+  const deleteRow = page.locator('#duplicatesList .duplicate-row:not(.is-hidden)').first();
+  await deleteRow.locator('.duplicate-check').check();
+  const deleteSelectedButton = page.locator('#duplicatesTrashButton');
+  assert.equal(await deleteSelectedButton.isVisible(), true);
+  assert.match(await deleteSelectedButton.textContent(), /删除所选（1）/);
+  await deleteSelectedButton.click();
+  await page.waitForSelector('#confirmDialog[open]');
+  assert.match(await page.locator('#confirmText').textContent(), /永久删除/);
+  await page.locator('#confirmOk').click();
+  await page.waitForFunction(
+    () => /永久删除/.test(document.querySelector('#toast')?.textContent || ''),
+    null,
+    { timeout: 15000 },
+  );
+  await page.waitForTimeout(400);
 }

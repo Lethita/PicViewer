@@ -1207,7 +1207,7 @@ export async function pickDirectory() {
     return;
   }
   try {
-    const handle = await window.showDirectoryPicker({ mode: 'read' });
+    const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
     if (await linkDirectory(handle)) await loadGallery();
   } catch (error) {
     if (error.name !== 'AbortError') toast(t('dirReadFailed'));
