@@ -91,23 +91,33 @@ export async function addTestVideo(page, { folderName = 'travel', name = 'clip.w
       canvas.height = 180;
       const context = canvas.getContext('2d');
       let tick = 0;
-      const timer = setInterval(() => {
+      // captureStream(0) + requestFrame keeps the generated WebM deterministic:
+      // a timer-driven captureStream(30) occasionally recorded an empty header.
+      const stream = canvas.captureStream(0);
+      const track = stream.getVideoTracks()[0];
+      const paint = () => {
         tick += 24;
         context.fillStyle = `hsl(${tick % 360}, 70%, 50%)`;
         context.fillRect(0, 0, canvas.width, canvas.height);
-      }, 33);
+        if (typeof track?.requestFrame === 'function') track.requestFrame();
+      };
+      paint();
 
       const mimeType = ['video/webm;codecs=vp8', 'video/webm'].find((type) => MediaRecorder.isTypeSupported(type));
-      const recorder = new MediaRecorder(canvas.captureStream(30), { mimeType });
+      const recorder = new MediaRecorder(stream, { mimeType });
       const chunks = [];
       recorder.ondataavailable = (event) => event.data.size && chunks.push(event.data);
       recorder.start();
+      const timer = setInterval(paint, 33);
       await new Promise((resolve) => setTimeout(resolve, milliseconds));
+      clearInterval(timer);
+      paint();
+      await new Promise((resolve) => setTimeout(resolve, 100));
       await new Promise((resolve) => {
         recorder.onstop = resolve;
         recorder.stop();
       });
-      clearInterval(timer);
+      track?.stop?.();
 
       const root = await navigator.storage.getDirectory();
       const folder = await root.getDirectoryHandle(folderName, { create: true });

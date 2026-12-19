@@ -1341,12 +1341,16 @@ export let comparePanY = 0;
 let compareDrag = null;
 let compareViewKey = '';
 let compareGroupIndex = -1;
+let compareOverlayChoice = null;
+let compareSplit = 0.5;
+let compareOverlayDrag = null;
 
 const compareZoomOutButton = document.getElementById('compareZoomOut');
 const compareZoomInButton = document.getElementById('compareZoomIn');
 const compareFitButton = document.getElementById('compareFit');
 const compareActualButton = document.getElementById('compareActual');
 const compareExpandButton = document.getElementById('compareExpand');
+const compareOverlayButton = document.getElementById('compareOverlay');
 const compareZoomLabel = document.getElementById('compareZoomLevel');
 
 function clampCompare(value, min, max) {
@@ -1556,6 +1560,9 @@ function loadCompareThumbnail(img, image) {
 
 export function openCompare(group, primaryKey) {
   compareGroupIndex = duplicatesFilteredGroups.indexOf(group);
+  compareOverlayChoice = null;
+  compareSplit = 0.5;
+  compareOverlayDrag = null;
   const keepKeys = new Set();
   const preferred =
     primaryKey && group.some((image) => image.key === primaryKey)
@@ -1572,6 +1579,201 @@ export function openCompare(group, primaryKey) {
 export function clearCompareUrls() {
   for (const url of compareUrls) URL.revokeObjectURL(url);
   compareUrls.clear();
+}
+
+function isCompareOverlayActive(compareState = duplicatesState.compare) {
+  if (!compareState || compareState.group.length !== 2) return false;
+  if (compareOverlayChoice === null) return elements.compareDialog.classList.contains('is-expanded');
+  return compareOverlayChoice;
+}
+
+function compareBaseMeta(image) {
+  const record = fingerprintCache.get(image.cacheKey) || {};
+  const dimensions = record.width > 0 && record.height > 0 ? `${record.width}×${record.height} · ` : '';
+  return `${image.path}\n${dimensions}${formatBytes(image.size || 0)}`;
+}
+
+function createCompareMedia(image) {
+  const media = document.createElement('div');
+  media.className = 'compare-media';
+  const img = document.createElement('img');
+  img.alt = image.name;
+  img.loading = 'lazy';
+  img.decoding = 'async';
+  img.draggable = false;
+  media.appendChild(img);
+  img.addEventListener('load', () => {
+    if (elements.compareDialog.open) applyCompareView();
+  });
+  loadCompareThumbnail(img, image);
+  loadCompareOriginal(img, image);
+  return media;
+}
+
+function createComparePick(image, keepKeys) {
+  const pick = document.createElement('label');
+  pick.className = 'compare-pick';
+  const box = document.createElement('input');
+  box.type = 'checkbox';
+  box.className = 'compare-picker';
+  box.checked = keepKeys.has(image.key);
+  box.setAttribute('aria-label', t('comparePickKeeper'));
+  box.addEventListener('change', () => setCompareKeep(image.key, box.checked));
+  const pickText = document.createElement('span');
+  pickText.textContent = t('comparePickKeeper');
+  pick.append(box, pickText);
+  return pick;
+}
+
+function createCompareMeta(image) {
+  const baseMeta = compareBaseMeta(image);
+  const meta = document.createElement('div');
+  meta.className = 'compare-meta';
+  meta.dataset.compareInfo = baseMeta;
+  meta.textContent = `${baseMeta} · ${t('compareZoomPercent')(comparePercent())}`;
+  return meta;
+}
+
+function buildCompareOverlay(group, keepKeys, suggestedKey) {
+  const [imageA, imageB] = group;
+  const wrap = document.createElement('div');
+  wrap.className = 'compare-overlay';
+  const stage = document.createElement('div');
+  stage.className = 'compare-overlay-stage';
+  stage.style.setProperty('--split', `${compareSplit * 100}%`);
+
+  const layerB = createCompareMedia(imageB);
+  layerB.classList.add('compare-overlay-layer', 'compare-overlay-layer-b');
+  const layerA = createCompareMedia(imageA);
+  layerA.classList.add('compare-overlay-layer', 'compare-overlay-layer-a');
+
+  const tagFor = (letter, image, className) => {
+    const tag = document.createElement('span');
+    tag.className = `compare-overlay-tag ${className}${keepKeys.has(image.key) ? ' is-keeper' : ''}`;
+    tag.dataset.compareKey = image.key;
+    tag.textContent = `${letter} · ${image.name}`;
+    tag.title = image.name;
+    return tag;
+  };
+  const tagA = tagFor('A', imageA, 'compare-overlay-tag-a');
+  const tagB = tagFor('B', imageB, 'compare-overlay-tag-b');
+
+  const divider = document.createElement('div');
+  divider.className = 'compare-overlay-divider';
+  divider.tabIndex = 0;
+  divider.setAttribute('role', 'slider');
+  divider.setAttribute('aria-label', t('compareOverlayHint'));
+  divider.setAttribute('aria-valuemin', '0');
+  divider.setAttribute('aria-valuemax', '100');
+  divider.setAttribute('aria-valuenow', String(Math.round(compareSplit * 100)));
+  const knob = document.createElement('span');
+  knob.textContent = '\u2194';
+  knob.setAttribute('aria-hidden', 'true');
+  divider.appendChild(knob);
+
+  const tip = document.createElement('span');
+  tip.className = 'compare-overlay-tip';
+  tip.textContent = t('compareOverlayTip');
+
+  stage.append(layerB, layerA, tagA, tagB, divider, tip);
+
+  const applySplit = (clientX) => {
+    const rect = stage.getBoundingClientRect();
+    if (!rect.width) return;
+    compareSplit = clampCompare((clientX - rect.left) / rect.width, 0.02, 0.98);
+    stage.style.setProperty('--split', `${compareSplit * 100}%`);
+    divider.setAttribute('aria-valuenow', String(Math.round(compareSplit * 100)));
+  };
+  stage.addEventListener('pointerdown', (event) => {
+    if (!(event.target instanceof Element) || !event.target.closest('.compare-overlay-divider')) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    compareOverlayDrag = { id: event.pointerId, stage };
+    try {
+      stage.setPointerCapture(event.pointerId);
+    } catch {
+      // Pointer capture is best-effort; dragging still tracks inside the stage.
+    }
+    applySplit(event.clientX);
+  });
+  stage.addEventListener('pointermove', (event) => {
+    if (!compareOverlayDrag || event.pointerId !== compareOverlayDrag.id) return;
+    applySplit(event.clientX);
+  });
+  const endDrag = (event) => {
+    if (!compareOverlayDrag || event.pointerId !== compareOverlayDrag.id) return;
+    const draggedStage = compareOverlayDrag.stage;
+    compareOverlayDrag = null;
+    try {
+      if (draggedStage.hasPointerCapture?.(event.pointerId)) draggedStage.releasePointerCapture(event.pointerId);
+    } catch {
+      // The browser may already have released the pointer.
+    }
+  };
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    stage.addEventListener(type, endDrag);
+  }
+  divider.addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    event.stopPropagation();
+    compareSplit = clampCompare(compareSplit + (event.key === 'ArrowRight' ? 0.05 : -0.05), 0.02, 0.98);
+    stage.style.setProperty('--split', `${compareSplit * 100}%`);
+    divider.setAttribute('aria-valuenow', String(Math.round(compareSplit * 100)));
+  });
+
+  wrap.appendChild(stage);
+
+  const dock = document.createElement('div');
+  dock.className = 'compare-overlay-dock';
+  for (const [letter, image] of [['A', imageA], ['B', imageB]]) {
+    const item = document.createElement('div');
+    item.className = `compare-overlay-item${keepKeys.has(image.key) ? ' is-keeper' : ''}`;
+    item.dataset.compareKey = image.key;
+    const letterEl = document.createElement('span');
+    letterEl.className = 'compare-overlay-letter';
+    letterEl.textContent = letter;
+    letterEl.setAttribute('aria-hidden', 'true');
+    const name = document.createElement('span');
+    name.className = 'compare-name';
+    name.textContent = image.name;
+    name.title = image.name;
+    item.append(letterEl, name);
+    if (image.key === suggestedKey) {
+      const badge = document.createElement('span');
+      badge.className = 'compare-badge';
+      badge.textContent = t('compareSuggestedKeep');
+      badge.title = t('compareSuggestedKeepHint');
+      item.appendChild(badge);
+    }
+    if (state.hidden.has(image.key)) {
+      const badge = document.createElement('span');
+      badge.className = 'compare-badge is-hidden';
+      badge.textContent = t('duplicatesHidden');
+      item.appendChild(badge);
+    }
+    const pick = createComparePick(image, keepKeys);
+    pick.classList.add('compare-overlay-pick');
+    item.appendChild(pick);
+    if (image.absolutePath && native.available()) {
+      const reveal = document.createElement('button');
+      reveal.type = 'button';
+      reveal.className = 'compare-reveal';
+      reveal.textContent = '\u2197';
+      reveal.title = t('duplicatesReveal');
+      reveal.setAttribute('aria-label', t('duplicatesReveal'));
+      reveal.onclick = (event) => {
+        event.stopPropagation();
+        native.revealInFolder(image.absolutePath).catch(() => {});
+      };
+      item.appendChild(reveal);
+    }
+    item.appendChild(createCompareMeta(image));
+    dock.appendChild(item);
+  }
+  wrap.appendChild(dock);
+  return wrap;
 }
 
 export async function renderCompare() {
@@ -1597,15 +1799,28 @@ export async function renderCompare() {
   elements.compareVerdict.textContent = compareVerdict(group);
   clearCompareUrls();
   body.replaceChildren();
+  compareOverlayDrag = null;
+
+  const overlayActive = isCompareOverlayActive(compareState);
+  body.classList.toggle('is-overlay', overlayActive);
+  body.dataset.panes = String(group.length);
+  if (compareOverlayButton) {
+    compareOverlayButton.hidden = group.length !== 2;
+    compareOverlayButton.setAttribute('aria-pressed', String(overlayActive));
+  }
 
   const suggestedKey = suggestedKeepKey(group);
 
+  if (overlayActive) {
+    body.appendChild(buildCompareOverlay(group, keepKeys, suggestedKey));
+  } else {
   for (const image of group) {
     const isHidden = state.hidden.has(image.key);
     const isKept = keepKeys.has(image.key);
     const pane = document.createElement('div');
     pane.className = `compare-pane${isHidden ? ' is-hidden' : ''}${isKept ? ' is-keeper' : ''}`;
     pane.dataset.imageKey = image.key;
+    pane.dataset.compareKey = image.key;
 
     const media = document.createElement('div');
     media.className = 'compare-media';
@@ -1679,6 +1894,7 @@ export async function renderCompare() {
     pane.append(media, heading, meta);
     body.appendChild(pane);
   }
+  }
   applyCompareView();
   updateCompareReviewControls();
 }
@@ -1700,11 +1916,14 @@ function setCompareKeep(imageKey, keep) {
   if (!compareState.keepKeys) compareState.keepKeys = new Set();
   if (keep) compareState.keepKeys.add(imageKey);
   else compareState.keepKeys.delete(imageKey);
-  for (const pane of elements.compareBody.querySelectorAll('.compare-pane')) {
-    const selected = compareState.keepKeys.has(pane.dataset.imageKey);
-    pane.classList.toggle('is-keeper', selected);
-    const box = pane.querySelector('.compare-picker');
+  for (const holder of elements.compareBody.querySelectorAll('.compare-pane, .compare-overlay-item')) {
+    const selected = compareState.keepKeys.has(holder.dataset.compareKey);
+    holder.classList.toggle('is-keeper', selected);
+    const box = holder.querySelector('.compare-picker');
     if (box) box.checked = selected;
+  }
+  for (const tag of elements.compareBody.querySelectorAll('.compare-overlay-tag')) {
+    tag.classList.toggle('is-keeper', compareState.keepKeys.has(tag.dataset.compareKey));
   }
   updateCompareReviewControls();
 }
@@ -1861,6 +2080,9 @@ function closeCompare() {
   compareViewKey = '';
   compareDrag = null;
   compareGroupIndex = -1;
+  compareOverlayChoice = null;
+  compareSplit = 0.5;
+  compareOverlayDrag = null;
   compareZoom = 1;
   comparePanX = 0;
   comparePanY = 0;
@@ -1870,6 +2092,7 @@ function closeCompare() {
   }
   clearCompareUrls();
   elements.compareBody.replaceChildren();
+  elements.compareBody.classList.remove('is-overlay');
   applyCompareView();
   if (elements.compareNav) elements.compareNav.hidden = true;
   if (elements.compareKeeperHint) elements.compareKeeperHint.textContent = '';
@@ -1890,10 +2113,20 @@ if (elements.compareKeepNext) elements.compareKeepNext.onclick = keepCompareSele
 if (elements.compareTrashRest) elements.compareTrashRest.onclick = trashCompareRest;
 if (elements.comparePrevGroup) elements.comparePrevGroup.onclick = () => moveCompareGroup(-1);
 if (elements.compareNextGroup) elements.compareNextGroup.onclick = () => moveCompareGroup(1);
+if (compareOverlayButton) {
+  compareOverlayButton.onclick = () => {
+    compareOverlayChoice = !isCompareOverlayActive();
+    renderCompare();
+  };
+}
 if (compareExpandButton) {
   compareExpandButton.onclick = () => {
     const expanded = elements.compareDialog.classList.toggle('is-expanded');
     compareExpandButton.setAttribute('aria-pressed', String(expanded));
+    // Expanding a pair switches to the full-width overlay (wipe) layout; the
+    // toolbar button can still switch back to side-by-side inside it.
+    compareOverlayChoice = null;
+    renderCompare();
     // The media boxes changed size, so the pan limits must be recalculated.
     applyCompareView();
   };

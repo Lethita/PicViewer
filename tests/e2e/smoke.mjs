@@ -532,6 +532,53 @@ export async function runSmoke(page, { log = console.log } = {}) {
   await page.keyboard.press('Escape');
   await page.waitForTimeout(200);
 
+  step('compare: expanded review uses the full window and an overlay wipe');
+  await page.locator('#duplicatesButton').click();
+  await page.waitForSelector('#duplicatesDialog[open]');
+  const overlayGroup = page
+    .locator('.duplicate-group')
+    .filter({ has: page.locator('.duplicate-group-head', { hasText: '完全相同' }) })
+    .filter({ hasText: 'dup-a.jpg' });
+  await overlayGroup.locator('.duplicate-group-compare').click();
+  await page.waitForSelector('#compareDialog[open]');
+  await page.waitForFunction(() => document.querySelectorAll('#compareBody .compare-pane').length === 2);
+  await page.locator('#compareExpand').click();
+  await page.waitForSelector('#compareBody.is-overlay .compare-overlay-stage');
+  assert.equal(await page.locator('#compareOverlay').getAttribute('aria-pressed'), 'true');
+  const stageBox = await page.locator('.compare-overlay-stage').boundingBox();
+  const viewport = page.viewportSize();
+  assert.ok(stageBox.width > viewport.width * 0.86, 'overlay stage spans the expanded window');
+  assert.ok(stageBox.height > viewport.height * 0.55, 'overlay stage uses the expanded height');
+  const divider = page.locator('.compare-overlay-divider');
+  const dividerBox = await divider.boundingBox();
+  await page.mouse.move(dividerBox.x + dividerBox.width / 2, dividerBox.y + dividerBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(dividerBox.x + 160, dividerBox.y + dividerBox.height / 2, { steps: 5 });
+  await page.mouse.up();
+  const splitAfterDrag = await page
+    .locator('.compare-overlay-stage')
+    .evaluate((node) => node.style.getPropertyValue('--split'));
+  assert.notEqual(splitAfterDrag, '50%', 'dragging the divider moves the wipe split');
+  assert.ok(
+    await page.locator('.compare-overlay-tag').first().isVisible(),
+    'the overlay labels both sides so the differing copies stay identifiable',
+  );
+  await page.locator('#compareOverlay').click();
+  await page.waitForFunction(() => document.querySelectorAll('#compareBody .compare-pane').length === 2);
+  assert.equal(
+    await page.locator('#compareBody').evaluate((node) => node.classList.contains('is-overlay')),
+    false,
+  );
+  const expandedMedia = await page.locator('.compare-pane .compare-media').first().boundingBox();
+  assert.ok(expandedMedia.height > viewport.height * 0.42, 'side-by-side media fills the expanded height');
+  await page.locator('#compareExpand').click();
+  await page.waitForFunction(() => document.querySelectorAll('#compareBody .compare-pane').length === 2);
+  assert.equal(await page.locator('#compareExpand').getAttribute('aria-pressed'), 'false');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+
   // ---------------------------------------------------------------- memory --
   step('memory: off-screen cards release decoded thumbnails and reload on scroll back');
   await seedGallery(page, { perFolder: 60, folderName: 'stress', id: 'stress-dir' });
