@@ -16,6 +16,8 @@ const entries = [
   'media.js',
   'lightbox.js',
   'gallery.js',
+  'duplicate-core.js',
+  'compare.js',
   'duplicates.js',
   'native.js',
   'shared.js',

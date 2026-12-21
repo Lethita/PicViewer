@@ -81,7 +81,9 @@ db.js                      IndexedDB：图库、目录源、收藏、已看、�
 media.js                   文件访问、缩略图/封面生成、内容哈希
 gallery.js                 扫描、图库加载、瀑布流、工具栏
 lightbox.js                灯箱：缩放/平移、视频、幻灯片、全屏
-duplicates.js              重复检测、对比视图、文件处置
+duplicate-core.js          指纹、哈希、隐藏/处置动作、重复扫描
+compare.js                 并排 / 叠图对比视图
+duplicates.js              重复工作台：等级筛选、分组列表、批量操作
 i18n.js                    中英文词典（由单元测试校验）
 shared.js                  纯函数工具（同时被单元测试引用）
 native.js                  Tauri 桥接（原生目录、缩略图、目录监听）
@@ -95,7 +97,7 @@ src-tauri/src/library.rs   原生扫描、缩略图、目录监听
 src-tauri/src/watch.rs     去抖后的文件系统事件泵
 ```
 
-模块之间是单向依赖链：`state -> db -> media -> lightbox -> gallery -> duplicates -> app`。
+模块之间是单向依赖链：`state -> db -> media -> lightbox -> gallery -> duplicate-core -> compare -> duplicates -> app`。
 
 桌面端由 Rust 负责打开目录、扫描与缩略图；浏览器端回退到 File System Access API。端到端测试同时覆盖两条链路（原生桥接用 OPFS 做契约级 mock，见 `tests/e2e/native-mock.mjs`）。
 

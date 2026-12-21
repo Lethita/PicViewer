@@ -11,7 +11,7 @@ const read = (file) => readFileSync(join(projectRoot, file), 'utf8');
 
 const html = read('index.html');
 // Every frontend module is scanned for t('key') references.
-const sourceModules = ['app.js', 'state.js', 'db.js', 'media.js', 'lightbox.js', 'gallery.js', 'duplicates.js'];
+const sourceModules = ['app.js', 'state.js', 'db.js', 'media.js', 'lightbox.js', 'gallery.js', 'duplicate-core.js', 'compare.js', 'duplicates.js'];
 const app = sourceModules.map(read).join('\n');
 
 /** Keys referenced from markup: data-i18n, data-i18n-aria, data-i18n-title, data-i18n-placeholder. */

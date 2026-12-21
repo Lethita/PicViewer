@@ -84,7 +84,9 @@ db.js                      IndexedDB: galleries, sources, favorites, seen, thumb
 media.js                   file access, thumbnail/poster generation, content hashing
 gallery.js                 scanning, gallery loading, masonry, toolbar
 lightbox.js                viewer: zoom/pan, video, slideshow, fullscreen
-duplicates.js              duplicate detection, compare view, file disposition
+duplicate-core.js          fingerprints, hashing, hidden/disposal actions, duplicate scan
+compare.js                 side-by-side / overlay compare view
+duplicates.js              duplicate workspace dialog: levels, group list, batch actions
 i18n.js                    zh/en dictionary (checked by unit tests)
 shared.js                  pure helpers (also used by the tests)
 native.js                  Tauri bridge (native folders, thumbnails, watching)
@@ -98,7 +100,7 @@ src-tauri/src/library.rs   native scanning, thumbnails, folder watching
 src-tauri/src/watch.rs     debounced filesystem event pump
 ```
 
-Module dependencies are a one-way chain: `state -> db -> media -> lightbox -> gallery -> duplicates -> app`.
+Module dependencies are a one-way chain: `state -> db -> media -> lightbox -> gallery -> duplicate-core -> compare -> duplicates -> app`.
 
 Desktop builds let Rust open folders, scan them and render thumbnails; the browser build falls back to the File System Access API. The end-to-end suite exercises both paths (the native bridge is mocked over OPFS, see `tests/e2e/native-mock.mjs`).
 
