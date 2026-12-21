@@ -41,7 +41,7 @@
     </header>
 
     <main>
-      <section id="galleryView" class="gallery-view">
+      <section class="gallery-view">
         <div class="gallery-heading">
           <div>
             <h1 data-i18n="images">图片</h1>
@@ -103,24 +103,65 @@
       </dl>
     </dialog>
 
-    <dialog id="duplicatesDialog" class="dialog dialog-wide">
-      <div class="dialog-head"><div><p class="eyebrow" data-i18n="duplicates">重复图片</p><h2 data-i18n="duplicatesTitle">查找重复</h2></div><button class="close-button" type="button" data-close="duplicatesDialog" data-i18n-aria="close" aria-label="关闭">×</button></div>
-      <p id="duplicatesStatus" class="duplicates-status"></p>
+    <dialog id="duplicatesDialog" class="dialog dialog-duplicates">
+      <div class="dialog-head duplicates-head">
+        <div><p class="eyebrow" data-i18n="duplicates">重复图片</p><h2 data-i18n="duplicatesTitle">查找重复</h2></div>
+        <div class="duplicates-head-actions">
+          <button id="duplicatesRestoreButton" class="text-button" type="button" hidden></button>
+          <button id="duplicatesScanButton" class="primary-button duplicates-scan" type="button" data-i18n="duplicatesScan">开始扫描</button>
+          <button id="duplicatesCancelButton" class="text-button" type="button" data-i18n="duplicatesCancel" hidden>取消</button>
+          <button class="close-button" type="button" data-close="duplicatesDialog" data-i18n-aria="close" aria-label="关闭">×</button>
+        </div>
+      </div>
+      <div class="duplicates-overview">
+        <p id="duplicatesStatus" class="duplicates-status"></p>
+        <div id="duplicatesLevels" class="duplicates-levels" role="group" data-i18n-aria="duplicatesLevels" aria-label="相似等级"></div>
+      </div>
       <div id="duplicatesList" class="duplicates-list"></div>
-      <div class="dialog-actions">
-        <button id="duplicatesCompareButton" class="primary-button" type="button" hidden>对比所选</button>
-        <button id="duplicatesHideSelectedButton" class="text-button" type="button" hidden></button>
-        <button id="duplicatesTrashButton" class="text-button danger" type="button" hidden></button>
-        <button id="duplicatesScanButton" class="primary-button" type="button" data-i18n="duplicatesScan">开始扫描</button>
-        <button id="duplicatesCancelButton" class="text-button" type="button" data-i18n="duplicatesCancel" hidden>取消</button>
-        <button id="duplicatesRestoreButton" class="text-button" type="button" hidden></button>
+      <div class="duplicates-footer">
+        <div class="duplicates-batch">
+          <button id="duplicatesSelectAllButton" class="duplicates-action" type="button" hidden></button>
+          <button id="duplicatesKeepBestButton" class="duplicates-action" type="button" hidden></button>
+          <button id="duplicatesKeepBestTrashButton" class="duplicates-action danger" type="button" hidden></button>
+        </div>
+        <div class="duplicates-selection">
+          <button id="duplicatesCompareButton" class="primary-button duplicates-selection-primary" type="button" hidden>对比所选</button>
+          <button id="duplicatesHideSelectedButton" class="text-button" type="button" hidden></button>
+          <button id="duplicatesTrashButton" class="text-button danger" type="button" hidden></button>
+        </div>
       </div>
     </dialog>
 
-    <dialog id="compareDialog" class="dialog dialog-wide">
-      <div class="dialog-head"><div><p class="eyebrow" data-i18n="duplicates">重复图片</p><h2 data-i18n="compareTitle">对比</h2></div><button class="close-button" type="button" data-close="compareDialog" data-i18n-aria="close" aria-label="关闭">×</button></div>
+    <dialog id="compareDialog" class="dialog dialog-wide dialog-compare">
+      <div class="dialog-head compare-head">
+        <div><p class="eyebrow" data-i18n="duplicates">重复图片</p><h2 data-i18n="compareTitle">对比</h2></div>
+        <div id="compareNav" class="compare-nav" hidden>
+          <button id="comparePrevGroup" class="compare-nav-button" type="button" data-i18n-aria="comparePrevGroup" aria-label="上一组">‹</button>
+          <span id="compareGroupPosition" class="compare-group-position" aria-live="polite"></span>
+          <button id="compareNextGroup" class="compare-nav-button" type="button" data-i18n-aria="compareNextGroup" aria-label="下一组">›</button>
+        </div>
+        <button class="close-button" type="button" data-close="compareDialog" data-i18n-aria="close" aria-label="关闭">×</button>
+      </div>
       <p id="compareVerdict" class="duplicates-status"></p>
+      <div id="compareTools" class="compare-tools" role="toolbar" data-i18n-aria="compareTitle" aria-label="对比">
+        <button id="compareZoomOut" class="compare-tool" type="button" data-i18n-aria="zoomOut" data-i18n-title="zoomOut" aria-label="缩小" title="缩小">−</button>
+        <span id="compareZoomLevel" class="compare-zoom-level" aria-live="polite">100%</span>
+        <button id="compareZoomIn" class="compare-tool" type="button" data-i18n-aria="zoomIn" data-i18n-title="zoomIn" aria-label="放大" title="放大">＋</button>
+        <span class="compare-tool-sep" aria-hidden="true"></span>
+        <button id="compareFit" class="compare-tool compare-tool-text" type="button" data-i18n="compareFit" data-i18n-aria="compareFit" data-i18n-title="compareFit" aria-label="适应" title="适应">适应</button>
+        <button id="compareActual" class="compare-tool compare-tool-text" type="button" data-i18n-aria="compareActualSize" data-i18n-title="compareActualSize" aria-label="原始大小（1:1）" title="原始大小（1:1）">1:1</button>
+        <button id="compareOverlay" class="compare-tool compare-tool-text" type="button" data-i18n="compareOverlay" data-i18n-aria="compareOverlayHint" data-i18n-title="compareOverlayHint" aria-label="叠图对比（拖动分隔线）" title="叠图对比（拖动分隔线）" aria-pressed="false" hidden>叠图</button>
+        <button id="compareExpand" class="compare-tool" type="button" data-i18n-aria="compareExpand" data-i18n-title="compareExpand" aria-label="展开对比窗口" title="展开对比窗口" aria-pressed="false">⛶</button>
+        <span class="compare-hint" data-i18n="compareHint">滚轮缩放 · 放大后拖动平移 · 双击切换 1:1 · 键盘 + − 0</span>
+      </div>
       <div id="compareBody" class="compare-body"></div>
+      <div class="compare-footer">
+        <span id="compareKeeperHint" class="compare-keeper-hint"></span>
+        <div class="compare-primary-actions">
+          <button id="compareTrashRest" class="text-button danger" type="button" hidden></button>
+          <button id="compareKeepNext" class="primary-button" type="button">隐藏其余并下一组</button>
+        </div>
+      </div>
     </dialog>
 
     <dialog id="confirmDialog" class="dialog dialog-compact">
@@ -146,7 +187,7 @@
     </dialog>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
-    <div id="dropZone" class="drop-zone"><strong data-i18n="drop">放开以添加目录</strong><span data-i18n="privacy">图片仍只保存在你的设备上</span></div>
+    <div class="drop-zone"><strong data-i18n="drop">放开以添加目录</strong><span data-i18n="privacy">图片仍只保存在你的设备上</span></div>
     <script type="module" src="./app.js"></script>
   </body>
 </html>

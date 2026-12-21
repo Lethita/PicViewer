@@ -4,13 +4,13 @@ import { directoryMap, subdirectoryHandles } from './state.js';
 import { cacheKeyFor, dhashFromGrid, isFlatGrid } from './shared.js';
 import * as native from './native.js';
 
-export const workerJobs = new Map();
+const workerJobs = new Map();
 
-export let workerSeq = 0;
+let workerSeq = 0;
 
 export const supportsBitmap = typeof createImageBitmap === 'function';
 
-export const thumbnailWorker = (() => {
+const thumbnailWorker = (() => {
   if (!('Worker' in window) || !('OffscreenCanvas' in window)) return null;
   try {
     return new Worker('./thumbnail-worker.js');
@@ -32,7 +32,7 @@ if (thumbnailWorker) {
 /* -------------------------------------------------------------------------- */
 /* IndexedDB                                                                  */
 
-export async function resolveFileHandle(directoryId, rootHandle, relativePath) {
+async function resolveFileHandle(directoryId, rootHandle, relativePath) {
   const parts = relativePath.split('/').filter(Boolean);
   const fileName = parts.pop();
   let directory = rootHandle;
@@ -49,6 +49,51 @@ export async function resolveFileHandle(directoryId, rootHandle, relativePath) {
     subdirectoryHandles.set(cacheKey, directory);
   }
   return directory.getFileHandle(fileName);
+}
+
+const handleWritePermissions = new WeakMap();
+
+/** Asks once for read-write access on a browser folder handle. */
+function ensureHandleWritable(handle) {
+  if (!handle || typeof handle.requestPermission !== 'function') return Promise.resolve(true);
+  let pending = handleWritePermissions.get(handle);
+  if (!pending) {
+    pending = handle
+      .requestPermission({ mode: 'readwrite' })
+      .then((permission) => {
+        const granted = permission === 'granted';
+        if (!granted) handleWritePermissions.delete(handle);
+        return granted;
+      })
+      .catch(() => {
+        handleWritePermissions.delete(handle);
+        return false;
+      });
+    handleWritePermissions.set(handle, pending);
+  }
+  return pending;
+}
+
+/**
+ * Permanently removes a file from a browser folder handle. The File System
+ * Access API has no recycle bin, so callers must warn before calling this.
+ */
+export async function removeFileByHandle(directory, relativePath) {
+  const root = directory?.handle;
+  if (!root) throw new Error('missing directory handle');
+  if (!(await ensureHandleWritable(root))) throw new Error('write permission denied');
+  const parts = relativePath.split('/').filter(Boolean);
+  const name = parts.pop();
+  if (!name) throw new Error('invalid relative path');
+  let folder = root;
+  for (const part of parts) folder = await folder.getDirectoryHandle(part);
+  const fileHandle = await folder.getFileHandle(name);
+  if (typeof fileHandle.remove === 'function') {
+    await fileHandle.remove();
+    return;
+  }
+  if (typeof folder.removeEntry !== 'function') throw new Error('delete unsupported');
+  await folder.removeEntry(name);
 }
 
 export async function fileFor(image) {
@@ -68,7 +113,7 @@ export async function fileFor(image) {
   return file;
 }
 
-export function workerThumbnail(file, width) {
+function workerThumbnail(file, width) {
   return new Promise((resolve, reject) => {
     const id = ++workerSeq;
     workerJobs.set(id, { resolve, reject });
@@ -103,18 +148,36 @@ export async function makeThumbnail(file, width) {
 /* -------------------------------------------------------------------------- */
 /* scanning                                                                   */
 
+/**
+ * Rebuilds the absolute path of a native entry restored from the sharded
+ * index. `writeCachedIndex` only persists the relative path (it stays valid
+ * when the folder is moved), so the root comes from the source record.
+ * Browser (handle) sources have no absolute path.
+ */
+function nativeEntryPath(directory, relativePath) {
+  if (directory?.kind !== 'path' || !directory.path || !relativePath) return undefined;
+  const windows = directory.path.includes('\\') || /^[A-Za-z]:/.test(directory.path);
+  const separator = windows ? '\\' : '/';
+  const base = directory.path.replace(/[\\/]+$/, '');
+  return `${base}${separator}${relativePath.split('/').filter(Boolean).join(separator)}`;
+}
+
 export function buildImages(directory, entries) {
   return entries.map((entry) => {
     const image = {
       key: `${directory.id}:${entry.relativePath}`,
       name: entry.name,
+      // Precomputed so gallery filtering never rebuilds/lowercases the haystack.
+      searchText: `${entry.name}\n${entry.relativePath || ''}`.toLowerCase(),
       kind: entry.kind || 'image',
       relativePath: entry.relativePath,
       path: `${directory.name}/${entry.relativePath}`,
       size: entry.size || 0,
       lastModified: entry.lastModified || 0,
       directoryId: directory.id,
-      absolutePath: entry.absolutePath,
+      // Entries restored from the index carry no absolute path; rebuild it
+      // from the source root so native thumbnails/hashing keep working.
+      absolutePath: entry.absolutePath || nativeEntryPath(directory, entry.relativePath),
       handle: entry.handle,
       file: entry.file,
     };
@@ -160,9 +223,11 @@ export async function videoPosterFromFile(file, width) {
   }
 }
 
-export let videoPosterUnavailable = false;
+let videoPosterUnavailable = false;
 
-export const coverUrls = new Map();
+const coverUrls = new Map();
+
+const COVER_URL_LIMIT = 200;
 
 export async function requestVideoPoster(path, width) {
   if (videoPosterUnavailable) return null;
@@ -177,15 +242,26 @@ export async function requestVideoPoster(path, width) {
 /** Persistent URL for an inline <video> cover (browser build creates a blob URL). */
 export async function coverUrlFor(image) {
   if (image.absolutePath) return `${native.fileUrl(image.absolutePath)}#t=0.1`;
-  if (coverUrls.has(image.cacheKey)) return `${coverUrls.get(image.cacheKey)}#t=0.1`;
+  if (coverUrls.has(image.cacheKey)) {
+    // Touch the entry so the LRU cap below evicts the oldest videos first.
+    const existing = coverUrls.get(image.cacheKey);
+    coverUrls.delete(image.cacheKey);
+    coverUrls.set(image.cacheKey, existing);
+    return `${existing}#t=0.1`;
+  }
   const file = await fileFor(image).catch(() => null);
   if (!file) return null;
   const url = URL.createObjectURL(file);
   coverUrls.set(image.cacheKey, url);
+  while (coverUrls.size > COVER_URL_LIMIT) {
+    const [oldestKey, oldestUrl] = coverUrls.entries().next().value;
+    coverUrls.delete(oldestKey);
+    URL.revokeObjectURL(oldestUrl);
+  }
   return `${url}#t=0.1`;
 }
 
-export async function digestHex(buffer) {
+async function digestHex(buffer) {
   const digest = await crypto.subtle.digest('SHA-256', buffer);
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
@@ -207,8 +283,16 @@ export async function quickHashOfFile(file) {
 
 export const fullHashOfFile = async (file) => digestHex(await file.arrayBuffer());
 
-export async function dhashOfFile(file) {
-  const bitmap = await createImageBitmap(file);
+/**
+ * Computes a 9x8 difference hash from an encoded image blob (a cached
+ * thumbnail or a File). Returns the encoded dimensions so callers can fall
+ * back to them when the natural size is unknown.
+ * @param {Blob} blob
+ * @returns {Promise<{dhash: string, width: number, height: number, flat: boolean}>}
+ */
+export async function dhashOfBlob(blob) {
+  if (!supportsBitmap) throw new Error('createImageBitmap unavailable');
+  const bitmap = await createImageBitmap(blob);
   try {
     const canvas = document.createElement('canvas');
     canvas.width = 9;
@@ -225,6 +309,10 @@ export async function dhashOfFile(file) {
   } finally {
     bitmap.close();
   }
+}
+
+export async function dhashOfFile(file) {
+  return dhashOfBlob(file);
 }
 
 /** Revokes the blob URLs kept for inline <video> covers. */

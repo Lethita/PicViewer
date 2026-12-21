@@ -91,23 +91,33 @@ export async function addTestVideo(page, { folderName = 'travel', name = 'clip.w
       canvas.height = 180;
       const context = canvas.getContext('2d');
       let tick = 0;
-      const timer = setInterval(() => {
+      // captureStream(0) + requestFrame keeps the generated WebM deterministic:
+      // a timer-driven captureStream(30) occasionally recorded an empty header.
+      const stream = canvas.captureStream(0);
+      const track = stream.getVideoTracks()[0];
+      const paint = () => {
         tick += 24;
         context.fillStyle = `hsl(${tick % 360}, 70%, 50%)`;
         context.fillRect(0, 0, canvas.width, canvas.height);
-      }, 33);
+        if (typeof track?.requestFrame === 'function') track.requestFrame();
+      };
+      paint();
 
       const mimeType = ['video/webm;codecs=vp8', 'video/webm'].find((type) => MediaRecorder.isTypeSupported(type));
-      const recorder = new MediaRecorder(canvas.captureStream(30), { mimeType });
+      const recorder = new MediaRecorder(stream, { mimeType });
       const chunks = [];
       recorder.ondataavailable = (event) => event.data.size && chunks.push(event.data);
       recorder.start();
+      const timer = setInterval(paint, 33);
       await new Promise((resolve) => setTimeout(resolve, milliseconds));
+      clearInterval(timer);
+      paint();
+      await new Promise((resolve) => setTimeout(resolve, 100));
       await new Promise((resolve) => {
         recorder.onstop = resolve;
         recorder.stop();
       });
-      clearInterval(timer);
+      track?.stop?.();
 
       const root = await navigator.storage.getDirectory();
       const folder = await root.getDirectoryHandle(folderName, { create: true });
@@ -148,6 +158,65 @@ export async function addDuplicateImages(page, { folderName = 'travel' } = {}) {
     await write('dup-b.jpg', original);
     await write('similar.jpg', await paint(320, 240, 0.35));
   }, folderName);
+}
+
+/**
+ * Writes `pairs` unique byte-identical pairs into one folder, enough to make
+ * the duplicate dialog span several render chunks.
+ */
+export async function addDuplicatePairs(page, { pairs = 40, folderName = 'dupchunk', id = 'dupchunk-dir' } = {}) {
+  await page.evaluate(
+    async ({ pairs, folderName, id }) => {
+      const root = await navigator.storage.getDirectory();
+      const folder = await root.getDirectoryHandle(folderName, { create: true });
+      let seed = 12345;
+      const rand = () => {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        return seed / 0x7fffffff;
+      };
+      const paint = async (index) => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 160;
+        canvas.height = 120;
+        const context = canvas.getContext('2d');
+        context.fillStyle = `hsl(${(index * 37) % 360}, 60%, 25%)`;
+        context.fillRect(0, 0, 160, 120);
+        for (let n = 0; n < 8; n += 1) {
+          context.fillStyle = `hsl(${Math.floor(rand() * 360)}, 70%, ${20 + Math.floor(rand() * 60)}%)`;
+          context.fillRect(
+            Math.floor(rand() * 160),
+            Math.floor(rand() * 120),
+            10 + Math.floor(rand() * 50),
+            10 + Math.floor(rand() * 40),
+          );
+        }
+        return new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.7));
+      };
+      const write = async (name, blob) => {
+        const handle = await folder.getFileHandle(name, { create: true });
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+      };
+      for (let index = 0; index < pairs; index += 1) {
+        const blob = await paint(index);
+        await write(`pair-${index}-a.jpg`, blob);
+        await write(`pair-${index}-b.jpg`, blob);
+      }
+      const db = await new Promise((resolve, reject) => {
+        const request = indexedDB.open('shiguang-db');
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('sources', 'readwrite');
+        tx.objectStore('sources').put({ id, galleryId: 'default', name: folderName, handle: folder, enabled: true });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    },
+    { pairs, folderName, id },
+  );
 }
 
 /** Thumbnail cache facts: tiers, byte budget bookkeeping and stored dimensions. */

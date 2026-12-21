@@ -6,9 +6,9 @@ import { fileFor } from './media.js';
 import { clamp } from './shared.js';
 import * as native from './native.js';
 
-export let lightboxToken = 0;
+let lightboxToken = 0;
 
-export function formatCaption(image) {
+function formatCaption(image) {
   if (!image.size) return image.path;
   const kilobytes = Math.max(1, Math.round(image.size / 1024));
   const date = new Date(image.lastModified).toLocaleDateString(state.locale === 'zh' ? 'zh-CN' : 'en-US');
@@ -37,7 +37,7 @@ export function zoomBy(delta) {
   applyZoom();
 }
 
-export function updateFavoriteButton(image) {
+function updateFavoriteButton(image) {
   elements.favoriteImage.classList.toggle('active', Boolean(image && state.favorites.has(image.key)));
 }
 
@@ -95,6 +95,7 @@ export async function openLightbox(index) {
     // no second in-memory copy of a potentially huge photo.
     elements.lightboxImage.src = native.fileUrl(image.absolutePath);
     applyZoom();
+    scheduleSlideshow();
     return;
   }
 
@@ -117,24 +118,24 @@ export function moveLightbox(step) {
   openLightbox((state.activeIndex + step + state.shuffled.length) % state.shuffled.length);
 }
 
-export const SLIDESHOW_DELAY = 3000;
+const SLIDESHOW_DELAY = 3000;
 
-export let slideshowTimer = null;
+let slideshowTimer = null;
 
-export function updateSlideshowButton() {
+function updateSlideshowButton() {
   if (!elements.slideshowButton) return;
   elements.slideshowButton.classList.toggle('active', state.slideshow);
   elements.slideshowButton.setAttribute('aria-pressed', String(state.slideshow));
   elements.slideshowButton.textContent = state.slideshow ? '\u2016' : '\u25B7';
 }
 
-export function clearSlideshowTimer() {
+function clearSlideshowTimer() {
   clearTimeout(slideshowTimer);
   slideshowTimer = null;
 }
 
 /** Queues the next slide; videos advance when they finish instead of on a timer. */
-export function scheduleSlideshow() {
+function scheduleSlideshow() {
   clearSlideshowTimer();
   if (!state.slideshow || !elements.lightbox.open) return;
   if (elements.lightboxVideo && !elements.lightboxVideo.hidden) return;
@@ -162,7 +163,7 @@ export async function setSlideshow(enabled) {
   }
 }
 
-export function stopLightboxVideo() {
+function stopLightboxVideo() {
   const video = elements.lightboxVideo;
   if (!video) return;
   video.pause();
@@ -170,7 +171,7 @@ export function stopLightboxVideo() {
   video.load();
 }
 
-export function closeLightbox() {
+function closeLightbox() {
   lightboxToken += 1;
   slideshowOwnsFullscreen = false;
   exitFullscreen();

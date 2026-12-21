@@ -43,6 +43,31 @@ export async function installNativeMock(page) {
       return file;
     }
 
+    // A reload renders from the cached index without calling scan_folder, so
+    // the in-memory `files` map would otherwise be empty and convertFileSrc()
+    // would hand out a `pending:` URL that the browser cannot load. Preload
+    // the OPFS tree once per document so asset URLs resolve immediately.
+    const preloadFiles = (async () => {
+      try {
+        const walk = async (directory, prefix) => {
+          for await (const [name, entry] of directory.entries()) {
+            if (entry.kind === 'directory') {
+              await walk(entry, `${prefix}${name}/`);
+              continue;
+            }
+            try {
+              files.set(`/mock/${prefix}${name}`, await entry.getFile());
+            } catch {
+              /* best effort */
+            }
+          }
+        };
+        await walk(await opfsRoot(), '');
+      } catch {
+        /* best effort */
+      }
+    })();
+
     const invoke = async (command, args = {}) => {
       calls.push({ command, args });
       switch (command) {
@@ -239,6 +264,7 @@ export async function installNativeMock(page) {
     // Resolve convertFileSrc() lazily: the app only reads it after a scan, and
     // scanning is what registers the files.
     window.__resolveAssetUrls = async () => {
+      await preloadFiles;
       for (const [path, value] of [...blobUrls]) {
         if (!value.startsWith('pending:')) continue;
         const file = await fileFor(path);
@@ -404,6 +430,39 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   assert.ok(after > before, 'a watcher event must trigger a rescan');
   log('  gallery picked up the new file without a manual refresh');
 
+  step('native: editing a file in place refreshes its metadata and thumbnail');
+  const photoSrcBefore = await page.locator('.photo-card[aria-label="photo-1.jpg"] img').getAttribute('src');
+  await page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    const folder = await root.getDirectoryHandle('travel');
+    const canvas = document.createElement('canvas');
+    canvas.width = 500;
+    canvas.height = 500;
+    const context = canvas.getContext('2d');
+    context.fillStyle = '#cc3333';
+    context.fillRect(0, 0, 500, 500);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.8));
+    const handle = await folder.getFileHandle('photo-1.jpg');
+    const writable = await handle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+    await window.__emitFolderChanged('/mock/travel');
+  });
+  await page.waitForFunction(
+    (beforeSrc) => {
+      const card = document.querySelector('.photo-card[aria-label="photo-1.jpg"]');
+      const image = card?.querySelector('img');
+      return Boolean(
+        image &&
+          image.getAttribute('src') &&
+          image.getAttribute('src') !== beforeSrc &&
+          image.naturalWidth === 500,
+      );
+    },
+    photoSrcBefore,
+    { timeout: 15000 },
+  );
+
   step('native: video folder (inline <video> cover without ffmpeg, playback through the asset URL)');
   await addTestVideo(page, { folderName: 'clips', name: 'clip.webm' });
   await page.evaluate(async () => {
@@ -527,15 +586,17 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   assert.ok(duplicateCommands.includes('hash_files'), 'content hashing must run in Rust');
   assert.ok(duplicateCommands.includes('dhash_files'), 'perceptual hashing must run in Rust');
 
-  await exactGroup.locator('.duplicate-row', { hasText: 'dup-b.jpg' }).locator('.duplicate-toggle').click();
+  await exactGroup.locator('.duplicate-row', { hasText: 'dup-b.jpg' }).locator('.duplicate-check').check();
+  await page.locator('#duplicatesHideSelectedButton').click();
   await page.waitForTimeout(400);
   assert.equal(await page.locator('.photo-card').count(), beforeHidden - 1);
   await page.locator('#duplicatesRestoreButton').click();
   await page.waitForTimeout(400);
   assert.equal(await page.locator('.photo-card').count(), beforeHidden);
   await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
 
-  step('native: compare, keep-only and move-to-trash');
+  step('native: compare review, keep and trash');
   await page.locator('#duplicatesButton').click();
   await page.waitForSelector('#duplicatesDialog[open]');
   const nativeExact = page
@@ -547,41 +608,181 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
   await page.waitForFunction(() => document.querySelectorAll('#compareBody .compare-pane').length === 2);
   assert.match(await page.locator('#compareVerdict').textContent(), /内容完全一致/);
 
+  step('native: compare view zooms, drags and resets every pane together');
+  const zoomLevel = page.locator('#compareZoomLevel');
+  assert.equal(await zoomLevel.textContent(), '100%');
+  for (let index = 0; index < 4; index += 1) await page.locator('#compareZoomIn').click();
+  assert.equal(await zoomLevel.textContent(), '300%');
+  assert.equal(
+    await page.locator('#compareDialog').evaluate((node) => node.style.getPropertyValue('--zoom')),
+    '3',
+  );
+  const mediaBox = await page.locator('.compare-pane .compare-media').first().boundingBox();
+  await page.mouse.move(mediaBox.x + mediaBox.width / 2, mediaBox.y + mediaBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(mediaBox.x + mediaBox.width / 2 - 70, mediaBox.y + mediaBox.height / 2 - 40, { steps: 5 });
+  await page.mouse.up();
+  const comparePan = await page.locator('#compareDialog').evaluate((node) => ({
+    x: node.style.getPropertyValue('--pan-x'),
+    y: node.style.getPropertyValue('--pan-y'),
+  }));
+  assert.notEqual(comparePan.x, '0px', 'dragging at 300% should pan the shared compare view');
+  assert.notEqual(comparePan.y, '0px', 'the same drag should pan vertically too');
+  await page.keyboard.press('0');
+  assert.equal(await zoomLevel.textContent(), '100%');
+  assert.equal(
+    await page.locator('#compareDialog').evaluate((node) => node.style.getPropertyValue('--pan-x')),
+    '0px',
+  );
+
+  step('native: review keeps the selected copy and advances');
+  assert.equal(await page.locator('#compareNav').isVisible(), true);
+  assert.equal(await page.locator('.compare-pane.is-keeper').count(), 1);
   const firstPane = page.locator('.compare-pane').first();
-  await firstPane.locator('.text-button', { hasText: '只保留这张' }).click();
+  const secondPane = page.locator('.compare-pane').nth(1);
+  assert.ok((await page.locator('#compareKeeperHint').textContent())?.includes('1 / 2'));
+  await secondPane.locator('.compare-picker').check();
+  assert.equal(await page.locator('.compare-pane.is-keeper').count(), 2);
+  assert.equal(await secondPane.evaluate((node) => node.classList.contains('is-keeper')), true);
+  assert.ok((await page.locator('#compareKeeperHint').textContent())?.includes('2 / 2'));
+  await firstPane.locator('.compare-picker').uncheck();
+  assert.equal(await page.locator('.compare-pane.is-keeper').count(), 1);
+  assert.ok((await page.locator('#compareKeeperHint').textContent())?.includes('1 / 2'));
+  assert.match(await page.locator('#compareKeepNext').textContent(), /隐藏其余（1）/);
+  await page.locator('#compareKeepNext').click();
+  await page.waitForTimeout(500);
+  await page.evaluate(() => {
+    const compare = document.querySelector('#compareDialog');
+    if (compare.open) compare.close();
+  });
   await page.waitForTimeout(300);
   const hiddenRow = page
     .locator('.duplicate-group')
     .filter({ has: page.locator('.duplicate-group-head', { hasText: '完全相同' }) })
     .locator('.duplicate-row.is-hidden');
-  assert.equal(await hiddenRow.count(), 1, 'keep-only hides the other member');
-  await page.locator('#compareDialog [data-close="compareDialog"]').click();
-  await page.waitForTimeout(150);
-
-  // restore, then trash the second copy from the compare view
+  assert.equal(await hiddenRow.count(), 1, 'keep action hides the other member');
   await page.locator('#duplicatesRestoreButton').click();
-  await page.waitForTimeout(200);
+  await page.waitForTimeout(300);
+
+  step('native: compare review trashes the rest');
   await nativeExact.locator('.duplicate-group-compare').click();
   await page.waitForSelector('#compareDialog[open]');
   await page.waitForFunction(() => document.querySelectorAll('#compareBody .compare-pane').length === 2);
-  await page.locator('.compare-pane').nth(1).locator('.text-button.danger', { hasText: '移到回收站' }).click();
+  const compareTrash = page.locator('#compareTrashRest');
+  assert.equal(await compareTrash.isVisible(), true, 'native review can trash the other copies');
+  const trashCallsBeforeCompare = await page.evaluate(
+    () => window.__mockCalls.filter((call) => call.command === 'trash_files').length,
+  );
+  const scansBeforeCompare = await page.evaluate(
+    () => window.__mockCalls.filter((call) => call.command === 'scan_folder').length,
+  );
+  await compareTrash.click();
   await page.waitForSelector('#confirmDialog[open]');
   assert.match(await page.locator('#confirmText').textContent(), /移到回收站/);
   await page.locator('#confirmOk').click();
-  await page.waitForTimeout(800);
+  await page.waitForFunction(
+    (before) => window.__mockCalls.filter((call) => call.command === 'trash_files').length > before,
+    trashCallsBeforeCompare,
+    { timeout: 15000 },
+  );
+  await page.waitForFunction(
+    (before) => window.__mockCalls.filter((call) => call.command === 'scan_folder').length > before,
+    scansBeforeCompare,
+    { timeout: 15000 },
+  );
+  await page.waitForTimeout(500);
 
   const trashCalls = await page.evaluate(() =>
     window.__mockCalls.filter((call) => call.command === 'trash_files').map((call) => call.args.paths[0]),
   );
   assert.equal(trashCalls.length, 1);
   assert.match(trashCalls[0], /mock\/dups\/dup-[ab]\.jpg$/);
-  assert.equal(await page.locator('#compareDialog').evaluate((node) => node.open), false, 'the group is gone after trashing');
-  await page.keyboard.press('Escape');
-  await page.waitForTimeout(200);
+  await page.evaluate(() => {
+    const compare = document.querySelector('#compareDialog');
+    if (compare.open) compare.close();
+    const duplicates = document.querySelector('#duplicatesDialog');
+    if (duplicates.open) duplicates.close();
+  });
+  await page.waitForTimeout(300);
 
-  step('native: slideshow uses window fullscreen and restores it on close');
+  step('native: batch keep-one moves every other copy to the trash');
+  await addDuplicateImages(page, { folderName: 'batchdups' });
+  await page.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('shiguang-db');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('sources', 'readwrite');
+      tx.objectStore('sources').put({
+        id: 'batchdups-dir',
+        galleryId: 'default',
+        kind: 'path',
+        name: 'batchdups',
+        path: '/mock/batchdups',
+        enabled: true,
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  });
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('.photo-card.is-loaded', { timeout: 30000 });
+  await page.locator('#duplicatesButton').click();
+  await page.waitForSelector('#duplicatesDialog[open]');
+  await page.locator('#duplicatesScanButton').click();
+  await page.waitForFunction(
+    () => {
+      const button = document.querySelector('#duplicatesScanButton');
+      const status = document.querySelector('#duplicatesStatus')?.textContent || '';
+      return button && !button.disabled && !status.includes('正在');
+    },
+    null,
+    { timeout: 60000 },
+  );
+  await page.locator('.duplicates-level-chip', { hasText: '完全相同' }).click();
+  await page.waitForFunction(() => {
+    const active = document.querySelector('.duplicates-level-chip.active');
+    return Boolean(active && (active.textContent || '').startsWith('完全相同'));
+  });
+  await page.waitForFunction(() => document.querySelectorAll('#duplicatesList .duplicate-group').length > 0);
+  const batchTrashButton = page.locator('#duplicatesKeepBestTrashButton');
+  assert.equal(await batchTrashButton.isVisible(), true, 'the native build exposes batch trash');
+  const trashCallsBefore = await page.evaluate(
+    () => window.__mockCalls.filter((call) => call.command === 'trash_files').length,
+  );
+  const scansBefore = await page.evaluate(
+    () => window.__mockCalls.filter((call) => call.command === 'scan_folder').length,
+  );
+  await batchTrashButton.click();
+  await page.waitForSelector('#confirmDialog[open]');
+  assert.match(await page.locator('#confirmText').textContent(), /回收站/);
+  await page.locator('#confirmOk').click();
+  await page.waitForFunction(
+    (before) => window.__mockCalls.filter((call) => call.command === 'trash_files').length > before,
+    trashCallsBefore,
+    { timeout: 15000 },
+  );
+  await page.waitForFunction(
+    (before) => window.__mockCalls.filter((call) => call.command === 'scan_folder').length > before,
+    scansBefore,
+    { timeout: 15000 },
+  );
+  await page.waitForTimeout(400);
+  assert.match(await page.locator('#toast').textContent(), /回收站/);
+  await page.evaluate(() => {
+    const duplicates = document.querySelector('#duplicatesDialog');
+    if (duplicates.open) duplicates.close();
+  });
+  await page.waitForTimeout(300);
+
+  step('native: slideshow keeps advancing through images and restores fullscreen on close');
+  await page.selectOption('#kindFilter', 'image');
+  await page.waitForTimeout(400);
   await page.locator('.photo-card').first().click();
   await page.waitForSelector('#lightbox[open]');
+  const slideshowCaption = await page.locator('#lightboxCaption').textContent();
   await page.locator('#slideshowButton').click();
   await page.waitForFunction(
     () => window.__mockCalls.some((call) => call.command === 'window_set_fullscreen' && call.args.value === true),
@@ -589,6 +790,23 @@ export async function runNativeSmoke(page, { log = console.log } = {}) {
     { timeout: 5000 },
   );
   assert.equal(await page.locator('#slideshowButton').evaluate((node) => node.classList.contains('active')), true);
+  await page.waitForFunction(
+    (previous) => {
+      const caption = document.querySelector('#lightboxCaption')?.textContent;
+      return Boolean(caption && caption !== previous);
+    },
+    slideshowCaption,
+    { timeout: 15000 },
+  );
+  const secondSlideshowCaption = await page.locator('#lightboxCaption').textContent();
+  await page.waitForFunction(
+    (previous) => {
+      const caption = document.querySelector('#lightboxCaption')?.textContent;
+      return Boolean(caption && caption !== previous);
+    },
+    secondSlideshowCaption,
+    { timeout: 15000 },
+  );
   await page.keyboard.press('Escape');
   await page.waitForFunction(
     () => window.__mockCalls.some((call) => call.command === 'window_set_fullscreen' && call.args.value === false),

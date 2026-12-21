@@ -35,7 +35,8 @@ If PicViewer is already running on the default port, the launcher opens the exis
 - Videos play in the lightbox with native controls (Space toggles playback); grid cards show a poster frame and duration. The browser build draws the poster with canvas; the desktop build asks `ffmpeg` when it is on PATH. When no poster can be produced, the card falls back to an inline muted `<video>` element showing the video's own first frame, and only shows a placeholder when the codec is unsupported
 - Randomized masonry layout with incremental loading
 - Full-size preview, zoom with drag-to-pan, fullscreen mode, and keyboard navigation
-- Find duplicates across **all galleries**: byte-identical copies (size + edge SHA-256, then full SHA-256) and visually similar pictures (64-bit dHash); compare them side by side and hide, keep only one, move to the system trash (desktop) or reveal in the file manager
+- Find duplicates within the **currently selected gallery**: byte-identical copies (size + edge SHA-256, then full SHA-256) and visually similar pictures (64-bit dHash); other galleries are never mixed into the scan, filter results by similarity level (identical, high, medium, low), select whole groups or all filtered results, batch keep one per group (hide the rest or move them to the system trash on desktop), review groups one by one with previous/next navigation, mark any number of copies to keep, then hide or move the rest to the system trash on desktop with one-click advance, compare side by side or as a full-width overlay wipe with a draggable divider using synchronized zoom/pan and 1:1 view, auto-fit the available space (expanded view fills the window and opens pairs in the overlay layout), and undo hidden batches
+- Copies in folders added through the browser File System Access API are permanently deleted (there is no recycle bin for folder handles); native folder paths use the system trash
 - Remember folder handles and thumbnails with IndexedDB, plus a sharded folder index so the next start renders almost instantly instead of rescanning everything
 - Thumbnails are generated off-thread (Rust on desktop, a Web Worker in the browser), sized to the actual column width, and kept within a byte budget
 - Chinese and English interface
@@ -59,13 +60,13 @@ Build the installers with `pnpm build` (the bundle targets are platform specific
 | `pnpm dev` | Run the Tauri desktop app |
 | `pnpm build` | Build desktop installers |
 
-For UI iteration the browser path is the fastest loop: run `pnpm start` and reload the page after editing `app.js` / `styles.css`.
-| `pnpm build` | Build desktop installers |
 | `pnpm check` | Syntax check + frontend bundle |
 | `pnpm test` | Unit tests (pure helpers + i18n consistency) |
 | `pnpm test:e2e` | Browser end-to-end suite (Playwright, real IndexedDB + OPFS) |
 | `pnpm capture:screenshot` | Regenerate `docs/screenshot.png` |
 | `pnpm icons` | Regenerate the app icon set from `icons/app-icon-1024.png` |
+
+For UI iteration the browser path is the fastest loop: run `pnpm start` and reload the page after editing `app.js` / `styles.css`.
 
 Rust tests and lints:
 
@@ -83,7 +84,9 @@ db.js                      IndexedDB: galleries, sources, favorites, seen, thumb
 media.js                   file access, thumbnail/poster generation, content hashing
 gallery.js                 scanning, gallery loading, masonry, toolbar
 lightbox.js                viewer: zoom/pan, video, slideshow, fullscreen
-duplicates.js              duplicate detection, compare view, file disposition
+duplicate-core.js          fingerprints, hashing, hidden/disposal actions, duplicate scan
+compare.js                 side-by-side / overlay compare view
+duplicates.js              duplicate workspace dialog: levels, group list, batch actions
 i18n.js                    zh/en dictionary (checked by unit tests)
 shared.js                  pure helpers (also used by the tests)
 native.js                  Tauri bridge (native folders, thumbnails, watching)
@@ -97,7 +100,7 @@ src-tauri/src/library.rs   native scanning, thumbnails, folder watching
 src-tauri/src/watch.rs     debounced filesystem event pump
 ```
 
-Module dependencies are a one-way chain: `state -> db -> media -> lightbox -> gallery -> duplicates -> app`.
+Module dependencies are a one-way chain: `state -> db -> media -> lightbox -> gallery -> duplicate-core -> compare -> duplicates -> app`.
 
 Desktop builds let Rust open folders, scan them and render thumbnails; the browser build falls back to the File System Access API. The end-to-end suite exercises both paths (the native bridge is mocked over OPFS, see `tests/e2e/native-mock.mjs`).
 

@@ -4,31 +4,34 @@ import { directoryMap, elements, galleryName, imageCache, isLive, isLoadedThumb,
 import { clearSeen, getThumbnail, loadFavoritesFor, pruneFavorites, putThumbnail, readCachedIndex, removeCachedIndex, removeGalleryRecord, removeSource, saveGallery, saveSource, sourcesFor, writeCachedIndex } from './db.js';
 import { buildImages, coverUrlFor, fileFor, makeThumbnail, requestVideoPoster, supportsBitmap, videoPosterFromFile } from './media.js';
 import { openLightbox } from './lightbox.js';
-import { columnCountFor, filterImages, formatDuration, sameImageSet, shortestColumn, shuffle, sortImages, thumbKeyFor, thumbnailWidthFor } from './shared.js';
+import { columnCountFor, filterImages, formatDuration, sameImageSet, shortestColumn, sortImages, thumbKeyFor, thumbnailWidthFor } from './shared.js';
 import { scanHandle } from './scan-core.js';
 import * as native from './native.js';
 
-export const BATCH_SIZE = 20;
+const BATCH_SIZE = 20;
 
-export const THUMBNAIL_CONCURRENCY = 3;
+const THUMBNAIL_CONCURRENCY = 3;
 
-export const DEFAULT_CARD_HEIGHT = 160;
+/** How many folders loadGallery scans at the same time. */
+const SCAN_CONCURRENCY = 3;
 
-export const INDEX_STALE_AFTER = 6 * 60 * 60 * 1000;
+const DEFAULT_CARD_HEIGHT = 160;
 
-export let pendingDeleteGallery = null;
+const INDEX_STALE_AFTER = 6 * 60 * 60 * 1000;
 
-export let loadToken = 0;
+let pendingDeleteGallery = null;
 
-export let scanWorker = null;
+let loadToken = 0;
 
-export let scanWorkerBroken = false;
+let scanWorker = null;
 
-export let scanSeq = 0;
+let scanWorkerBroken = false;
 
-export const scanJobs = new Map();
+let scanSeq = 0;
 
-export function scanWorkerInstance() {
+const scanJobs = new Map();
+
+function scanWorkerInstance() {
   if (scanWorkerBroken || !('Worker' in window)) return null;
   if (scanWorker) return scanWorker;
   try {
@@ -68,7 +71,7 @@ export function scanWorkerInstance() {
   return scanWorker;
 }
 
-export function workerScan(handle, onProgress) {
+function workerScan(handle, onProgress) {
   return new Promise((resolve, reject) => {
     const id = ++scanSeq;
     scanJobs.set(id, { resolve, reject, onProgress });
@@ -105,7 +108,7 @@ export async function scanDirectory(directory, onProgress) {
 export const collectImages = (directories) =>
   directories.flatMap((directory) => imageCache.get(directory.id) || []).filter((image) => !state.hidden.has(image.key));
 
-export async function permissionFor(directory) {
+async function permissionFor(directory) {
   // Native (path) folders need no per-launch permission.
   if (directory.kind === 'path') return true;
   if (!directory.handle) return false;
@@ -117,7 +120,7 @@ export async function permissionFor(directory) {
   }
 }
 
-export async function requestPermissionFor(directory) {
+async function requestPermissionFor(directory) {
   if (await permissionFor(directory)) return true;
   if (typeof directory.handle?.requestPermission !== 'function') return false;
   try {
@@ -131,14 +134,14 @@ export async function requestPermissionFor(directory) {
 /* native folder watching                                                     */
 
 /** folder path -> OS watcher is active */
-export const watchedPaths = new Set();
+const watchedPaths = new Set();
 
-export const pendingRescans = new Map();
+const pendingRescans = new Map();
 
-export let nativeSubscriptions = [];
+let nativeSubscriptions = [];
 
 /** Keeps the set of watched folders in sync with the active gallery. */
-export async function syncWatchers() {
+async function syncWatchers() {
   if (!native.available()) return;
   const wanted = new Set(
     state.directories
@@ -159,7 +162,7 @@ export async function syncWatchers() {
 }
 
 /** Rescans one native folder after the OS reported a change. */
-export async function rescanFolder(path) {
+async function rescanFolder(path) {
   const directory = state.directories.find((entry) => entry.kind === 'path' && entry.path === path);
   if (!directory || directory.enabled === false) return;
   const scroll = window.scrollY;
@@ -182,7 +185,7 @@ export async function rescanFolder(path) {
   renderDirectories();
 }
 
-export function scheduleRescan(path) {
+function scheduleRescan(path) {
   clearTimeout(pendingRescans.get(path));
   pendingRescans.set(
     path,
@@ -202,7 +205,7 @@ export function setImages(images) {
 }
 
 /** Applies the toolbar filters and sort order, then re-renders the masonry. */
-export function applyView() {
+function applyView() {
   const filtered = filterImages(state.images, state.view, { favorites: state.favorites, seen: state.seen });
   state.shuffled = sortImages(filtered, state.view.sort, {
     locale: state.locale === 'zh' ? 'zh-CN' : 'en',
@@ -212,6 +215,9 @@ export function applyView() {
   state.renderVersion += 1;
   state.renderPending = false;
   state.previewQueue.length = 0;
+  // Old cards are about to leave the DOM; stop observing them so the observer
+  // never keeps detached nodes (and their image data) alive.
+  cardObserver.disconnect();
   elements.gallery.replaceChildren();
   elements.loading.hidden = state.shuffled.length === 0;
   syncViewControls();
@@ -219,7 +225,7 @@ export function applyView() {
   renderMore();
 }
 
-export function showLoading(visible) {
+function showLoading(visible) {
   elements.loading.hidden = !visible;
 }
 
@@ -263,26 +269,49 @@ export async function loadGallery({ rescan = false } = {}) {
 
   if (toScan.length) {
     showLoading(true);
-    for (const directory of toScan) {
-      let entries;
-      try {
-        entries = await scanDirectory(directory, (found) => {
-          if (token === loadToken) elements.imageCount.textContent = t('indexing')(found);
-        });
-      } catch {
-        // A deleted folder, an unmounted drive or a locked directory must only
-        // affect that folder, never the whole gallery.
-        directory.unavailable = true;
-        directory.count = null;
-        continue;
-      }
+    // Most of a folder scan is spent waiting on disk or the worker, so scan a
+    // few folders concurrently instead of one after another. A shared cursor
+    // hands out work; JS is single-threaded so the index update is atomic.
+    const queue = [...toScan];
+    let nextIndex = 0;
+    const progress = new Map();
+    const reportProgress = (directory, found) => {
       if (token !== loadToken) return;
-      directory.unavailable = false;
-      imageCache.set(directory.id, buildImages(directory, entries));
-      directory.count = imageCache.get(directory.id).length;
-      directory.scannedAt = Date.now();
-      writeCachedIndex(directory, entries);
-    }
+      // Each scan restarts its count at zero, and concurrent folders finish at
+      // different times, so keep each folder's high-water mark and show their
+      // sum: the displayed total can only move forward, never jump backwards.
+      const previous = progress.get(directory.id) || 0;
+      progress.set(directory.id, Math.max(previous, found || 0));
+      let total = 0;
+      for (const value of progress.values()) total += value;
+      elements.imageCount.textContent = t('indexing')(total);
+    };
+    const runScanWorker = async () => {
+      while (nextIndex < queue.length) {
+        if (token !== loadToken) return;
+        const directory = queue[nextIndex++];
+        let entries;
+        try {
+          entries = await scanDirectory(directory, (found) => reportProgress(directory, found));
+        } catch {
+          // A deleted folder, an unmounted drive or a locked directory must only
+          // affect that folder, never the whole gallery. A stale load must not
+          // mark anything at all.
+          if (token !== loadToken) return;
+          directory.unavailable = true;
+          directory.count = null;
+          continue;
+        }
+        if (token !== loadToken) return;
+        directory.unavailable = false;
+        imageCache.set(directory.id, buildImages(directory, entries));
+        directory.count = imageCache.get(directory.id).length;
+        directory.scannedAt = Date.now();
+        writeCachedIndex(directory, entries);
+      }
+    };
+    const workerCount = Math.min(SCAN_CONCURRENCY, queue.length);
+    await Promise.all(Array.from({ length: workerCount }, runScanWorker));
     if (token !== loadToken) return;
     const next = collectImages(activeDirectories);
     if (!sameImageSet(next, state.images)) setImages(next);
@@ -296,7 +325,7 @@ export async function loadGallery({ rescan = false } = {}) {
   syncWatchers();
 }
 
-export async function switchGallery(id) {
+async function switchGallery(id) {
   if (id === state.activeGallery && state.images.length) {
     renderGalleryPicker();
     return;
@@ -322,7 +351,7 @@ export async function switchGallery(id) {
 /* shell, directories, gallery menu                                           */
 
 /** Rebuilds the folder filter so it only lists the active gallery's folders. */
-export function updateDirectoryFilterOptions() {
+function updateDirectoryFilterOptions() {
   if (!elements.directoryFilter) return;
   const select = elements.directoryFilter;
   const current = state.view.directoryId;
@@ -453,7 +482,7 @@ export async function createGallery(name) {
   toast(t('galleryCreated')(gallery.name));
 }
 
-export async function deleteGallery(id) {
+async function deleteGallery(id) {
   if (state.galleries.length <= 1) {
     toast(t('keepOneGallery'));
     return;
@@ -564,7 +593,68 @@ export function renderDirectories() {
 /* -------------------------------------------------------------------------- */
 /* masonry gallery                                                            */
 
-export function createCard(image, index) {
+/**
+ * Cards far outside the viewport keep their DOM slot (so the masonry layout
+ * and scroll height stay intact) but drop their decoded thumbnail. Chromium
+ * keeps the decoded bitmap alive for every <img> that still has a source; a
+ * long session over a large library would otherwise accumulate gigabytes of
+ * decoded images even though the blob URL cache is bounded. The observer
+ * reloads a card through the preview queue when it scrolls back near view.
+ */
+const CARD_RELEASE_MARGIN = 1200;
+
+function releaseRenderedCard(card) {
+  if (!card?.isConnected || card.dataset.previewState !== 'loaded') return false;
+  const img = card.querySelector('img');
+  if (img) img.removeAttribute('src');
+  for (const cover of card.querySelectorAll('video.video-cover')) {
+    try {
+      cover.pause();
+    } catch {
+      /* a cover that was never playing */
+    }
+    cover.removeAttribute('src');
+    cover.load?.();
+    cover.remove();
+  }
+  card.classList.remove('is-loaded', 'has-cover');
+  card.dataset.previewState = 'released';
+  return true;
+}
+
+/** Releases a card whose preview task just finished while it was off-screen. */
+function maybeReleaseOffscreenCard(card) {
+  if (!card?.isConnected || card.dataset.previewState !== 'loaded') return;
+  const rect = card.getBoundingClientRect();
+  if (rect.bottom < -CARD_RELEASE_MARGIN || rect.top > window.innerHeight + CARD_RELEASE_MARGIN) {
+    releaseRenderedCard(card);
+  }
+}
+
+function queueCardPreview(card) {
+  if (!card?.isConnected || card.dataset.previewState !== 'released') return;
+  const image = state.shuffled[Number(card.dataset.index)];
+  if (!image) return;
+  card.dataset.previewState = 'queued';
+  queuePreview({ image, card, version: state.renderVersion, width: thumbnailWidth() });
+}
+
+const cardObserver = new IntersectionObserver(
+  (entries) => {
+    for (const entry of entries) {
+      const card = entry.target;
+      if (!card.isConnected) {
+        cardObserver.unobserve(card);
+        continue;
+      }
+      if (entry.isIntersecting) queueCardPreview(card);
+      else releaseRenderedCard(card);
+    }
+  },
+  { rootMargin: `${CARD_RELEASE_MARGIN}px 0px` },
+);
+
+function createCard(image, index) {
   const isVideo = image.kind === 'video';
   const card = document.createElement('button');
   card.type = 'button';
@@ -607,10 +697,11 @@ export function createCard(image, index) {
     state.lastFocusedCard = card;
     openLightbox(index);
   });
+  cardObserver.observe(card);
   return card;
 }
 
-export function applyAspect(image, card, width = image.width, height = image.height) {
+function applyAspect(image, card, width = image.width, height = image.height) {
   if (!width || !height) return;
   const shell = card.querySelector('.image-shell');
   if (shell) shell.style.aspectRatio = `${width} / ${height}`;
@@ -623,7 +714,7 @@ export function applyAspect(image, card, width = image.width, height = image.hei
   card.dataset.estimatedHeight = String(estimated);
 }
 
-export function ensureColumns() {
+function ensureColumns() {
   const count = columnCountFor(window.innerWidth);
   let columns = [...elements.gallery.querySelectorAll('.gallery-column')];
   if (columns.length === count) return columns;
@@ -647,17 +738,17 @@ export function ensureColumns() {
   return columns;
 }
 
-export function shouldLoadMore() {
+function shouldLoadMore() {
   if (state.loading || state.renderPending || state.visible >= state.shuffled.length) return false;
   const columns = [...elements.gallery.querySelectorAll('.gallery-column')];
   if (!columns.length) return true;
   return Math.min(...columns.map((column) => column.getBoundingClientRect().bottom)) < window.innerHeight + 1400;
 }
 
-export let cardWidthCache = 0;
+let cardWidthCache = 0;
 
 /** CSS pixel width of one masonry card, measured from the live layout. */
-export function cardWidth() {
+function cardWidth() {
   if (cardWidthCache) return cardWidthCache;
   const columns = columnCountFor(window.innerWidth);
   const available = elements.gallery.clientWidth || window.innerWidth;
@@ -666,11 +757,11 @@ export function cardWidth() {
   return cardWidthCache;
 }
 
-export function thumbnailWidth() {
+function thumbnailWidth() {
   return thumbnailWidthFor(cardWidth(), window.devicePixelRatio || 1);
 }
 
-export function renderMore() {
+function renderMore() {
   if (state.loading || state.renderPending || state.visible >= state.shuffled.length) {
     if (!state.loading) elements.loading.hidden = true;
     return;
@@ -693,6 +784,7 @@ export function renderMore() {
       const column = shortestColumn(columns);
       column.appendChild(card);
       column.dataset.height = String(Number(column.dataset.height || 0) + DEFAULT_CARD_HEIGHT);
+      card.dataset.previewState = 'queued';
       queuePreview({ image, card, version, width });
     }
     state.visible = end;
@@ -725,7 +817,7 @@ export function restoreScroll(target) {
   });
 }
 
-export function reshuffle({ scroll = true } = {}) {
+function reshuffle({ scroll = true } = {}) {
   if (state.view.favoritesOnly && !state.images.some((image) => state.favorites.has(image.key))) {
     toast(t('noFavorites'));
   }
@@ -739,25 +831,29 @@ export function reshuffle({ scroll = true } = {}) {
 /* -------------------------------------------------------------------------- */
 /* thumbnail preview queue                                                    */
 
-export function queuePreview(task) {
+function queuePreview(task) {
   state.previewQueue.push(task);
   pumpPreviewQueue();
 }
 
-export function pumpPreviewQueue() {
+function pumpPreviewQueue() {
   while (state.previewWorkers < THUMBNAIL_CONCURRENCY && state.previewQueue.length) {
     const task = state.previewQueue.shift();
+    if (task.card?.isConnected) task.card.dataset.previewState = 'loading';
     state.previewWorkers += 1;
     loadPreview(task)
       .catch(() => {})
       .finally(() => {
+        const card = task.card;
+        if (card?.dataset.previewState === 'loading') card.dataset.previewState = 'loaded';
+        maybeReleaseOffscreenCard(card);
         state.previewWorkers -= 1;
         pumpPreviewQueue();
       });
   }
 }
 
-export function paintCard(image, card, version, url) {
+function paintCard(image, card, version, url) {
   if (!isLive(version, card)) return;
   const img = card.querySelector('img');
   if (!img) return;
@@ -773,20 +869,27 @@ export function paintCard(image, card, version, url) {
     },
     { once: true },
   );
-  img.addEventListener('error', () => card.remove(), { once: true });
+  img.addEventListener(
+    'error',
+    () => {
+      cardObserver.unobserve(card);
+      card.remove();
+    },
+    { once: true },
+  );
   img.src = url;
 }
 
 /** Placeholder aspect ratio used until a poster frame exists. */
-export const VIDEO_PLACEHOLDER_ASPECT = [16, 9];
+const VIDEO_PLACEHOLDER_ASPECT = [16, 9];
 
-export function setDurationBadge(card, seconds) {
+function setDurationBadge(card, seconds) {
   const badge = card.querySelector('.video-duration');
   if (badge) badge.textContent = formatDuration(seconds);
 }
 
 /** URL for a video source: asset protocol on desktop, blob URL in the browser. */
-export async function videoSourceFor(image) {
+async function videoSourceFor(image) {
   if (image.absolutePath) return { url: native.fileUrl(image.absolutePath), cleanup: () => {} };
   const file = await fileFor(image).catch(() => null);
   if (!file) return null;
@@ -795,7 +898,7 @@ export async function videoSourceFor(image) {
 }
 
 /** Reads the duration from metadata only (no decoding of the whole clip). */
-export async function readVideoDuration(image) {
+async function readVideoDuration(image) {
   const source = await videoSourceFor(image);
   if (!source) return null;
   const video = document.createElement('video');
@@ -817,7 +920,7 @@ export async function readVideoDuration(image) {
   }
 }
 
-export function queueVideoDuration(image, card) {
+function queueVideoDuration(image, card) {
   if (Number.isFinite(image.duration) && image.duration > 0) {
     setDurationBadge(card, image.duration);
     return;
@@ -842,7 +945,7 @@ export function queueVideoDuration(image, card) {
  * the canvas grab cannot decode): let the webview render the video's own frame
  * with `preload="metadata"` + a `#t=` fragment. No CORS/canvas involved.
  */
-export async function showVideoCover(image, card, version) {
+async function showVideoCover(image, card, version) {
   const url = await coverUrlFor(image);
   if (!url || !isLive(version, card)) return false;
 
@@ -890,7 +993,7 @@ export async function showVideoCover(image, card, version) {
   return true;
 }
 
-export async function loadVideoPreview({ image, card, version, width, thumbKey }) {
+async function loadVideoPreview({ image, card, version, width, thumbKey }) {
   const reuse = objectUrlFor(thumbKey) ?? (isLoadedThumb(image) ? objectUrlFor(image.thumb.key) : null);
   if (reuse) {
     image.thumb = { key: thumbKey, url: reuse };
@@ -939,7 +1042,7 @@ export async function loadVideoPreview({ image, card, version, width, thumbKey }
   queueVideoDuration(image, card);
 }
 
-export async function loadPreview({ image, card, version, width }) {
+async function loadPreview({ image, card, version, width }) {
   if (!isLive(version, card)) return;
   const thumbKey = thumbKeyFor(image.cacheKey, width);
 
@@ -1036,7 +1139,7 @@ export async function loadPreview({ image, card, version, width }) {
 /* -------------------------------------------------------------------------- */
 /* lightbox                                                                   */
 
-export function addSourceToGallery(handle) {
+function addSourceToGallery(handle) {
   return {
     id: newId(),
     galleryId: state.activeGallery,
@@ -1048,7 +1151,7 @@ export function addSourceToGallery(handle) {
 }
 
 /** Links an absolute folder path (native builds). */
-export async function linkFolder(folder) {
+async function linkFolder(folder) {
   if (state.directories.some((directory) => directory.kind === 'path' && directory.path === folder.path)) {
     toast(t('directoryExists'));
     return false;
@@ -1070,7 +1173,7 @@ export async function linkFolder(folder) {
 }
 
 /** Adds a folder to the active gallery unless it is already linked there. */
-export async function linkDirectory(handle) {
+async function linkDirectory(handle) {
   for (const directory of state.directories) {
     if (typeof directory.handle?.isSameEntry !== 'function') continue;
     try {
@@ -1089,7 +1192,7 @@ export async function linkDirectory(handle) {
   return true;
 }
 
-export async function pickDirectory() {
+async function pickDirectory() {
   if (native.available()) {
     try {
       const folder = await native.pickFolder();
@@ -1111,7 +1214,7 @@ export async function pickDirectory() {
   }
 }
 
-export async function reconnectDirectories() {
+async function reconnectDirectories() {
   const pending = state.directories.filter((directory) => directory.enabled !== false && directory.kind !== 'path');
   if (!pending.length) {
     await loadGallery();
@@ -1312,7 +1415,7 @@ export function stopNativeWatchers() {
   nativeSubscriptions = [];
 }
 
-export async function resetSeen() {
+async function resetSeen() {
   await clearSeen();
   if (elements.resetSeenButton) elements.resetSeenButton.hidden = true;
   applyView();
