@@ -7,7 +7,7 @@ import { collectImages, readIndexedImages, refreshSources, renderShell, scanDire
 import { formatBytes, groupExactDuplicates, groupSimilarImages, hammingDistanceHex, maxHammingDistance, sameImageSet, similarityLevelForDistance, sizeCollisions, thumbKeyFor } from './shared.js';
 import * as native from './native.js';
 
-export const duplicatesState = {
+const duplicatesState = {
   running: false,
   cancelled: false,
   scanned: false,
@@ -20,10 +20,10 @@ export const duplicatesState = {
 };
 
 /** cacheKey -> { quick?, full?, dhash?, width?, height?, flat? } */
-export const fingerprintCache = new Map();
+const fingerprintCache = new Map();
 
 /** How many duplicate groups are appended per render chunk. */
-export const DUPLICATE_GROUP_CHUNK = 30;
+const DUPLICATE_GROUP_CHUNK = 30;
 
 /** How many groups the dialog currently shows; kept across action re-renders. */
 let duplicatesRenderedGroups = 0;
@@ -68,12 +68,12 @@ function similarityInfoForGroup(group) {
   return info;
 }
 
-export function setDuplicatesStatus(text) {
+function setDuplicatesStatus(text) {
   duplicatesState.status = text;
   if (elements.duplicatesStatus) elements.duplicatesStatus.textContent = text;
 }
 
-export async function loadFingerprint(image) {
+async function loadFingerprint(image) {
   const cached = fingerprintCache.get(image.cacheKey);
   if (cached) return cached;
   const stored = await dbGet('fingerprints', image.cacheKey).catch(() => null);
@@ -81,7 +81,7 @@ export async function loadFingerprint(image) {
   return stored || null;
 }
 
-export function rememberFingerprint(image, patch) {
+function rememberFingerprint(image, patch) {
   const next = { ...(fingerprintCache.get(image.cacheKey) || {}), ...patch };
   fingerprintCache.set(image.cacheKey, next);
   dbPut('fingerprints', next, image.cacheKey).catch(() => {});
@@ -89,7 +89,7 @@ export function rememberFingerprint(image, patch) {
 }
 
 /** Runs `worker` over `items` with bounded concurrency; stops when cancelled. */
-export async function mapLimit(items, limit, worker) {
+async function mapLimit(items, limit, worker) {
   let cursor = 0;
   const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
     while (cursor < items.length && !duplicatesState.cancelled) {
@@ -102,13 +102,13 @@ export async function mapLimit(items, limit, worker) {
 }
 
 /** Paths per native `hash_files` IPC call: quick mode only reads the edges. */
-export const QUICK_HASH_BATCH = 128;
+const QUICK_HASH_BATCH = 128;
 
 /** Paths per native `hash_files` IPC call: full mode reads whole files. */
-export const FULL_HASH_BATCH = 24;
+const FULL_HASH_BATCH = 24;
 
 /** Paths per native `dhash_files` IPC call after the thumbnail cache misses. */
-export const DHASH_BATCH = 24;
+const DHASH_BATCH = 24;
 
 /** Cached 320px thumbnails decoded in parallel on the JS side. */
 const THUMBNAIL_HASH_CONCURRENCY = 4;
@@ -148,7 +148,7 @@ async function perceptualFromCachedThumb(image) {
   return true;
 }
 
-export async function computeQuickHashes(images, onProgress) {
+async function computeQuickHashes(images, onProgress) {
   const total = images.length;
   let done = 0;
   if (!total || duplicatesState.cancelled) return;
@@ -178,7 +178,7 @@ export async function computeQuickHashes(images, onProgress) {
   });
 }
 
-export async function computeFullHashes(images, onProgress) {
+async function computeFullHashes(images, onProgress) {
   const total = images.length;
   let done = 0;
   if (!total || duplicatesState.cancelled) return;
@@ -206,7 +206,7 @@ export async function computeFullHashes(images, onProgress) {
   });
 }
 
-export async function computePerceptualHashes(images, onProgress) {
+async function computePerceptualHashes(images, onProgress) {
   const total = images.length;
   let done = 0;
   if (!total || duplicatesState.cancelled) return;
@@ -305,7 +305,7 @@ function nativePathKey(path) {
 let lastCollectedDirectoryIds = [];
 
 /** Images from the active gallery only; other galleries never enter the scan. */
-export async function collectLibraryImages(onProgress) {
+async function collectLibraryImages(onProgress) {
   lastCollectedDirectoryIds = [];
   let sources = [];
   try {
@@ -403,7 +403,7 @@ export async function collectLibraryImages(onProgress) {
   return collected;
 }
 
-export function persistHiddenState() {
+function persistHiddenState() {
   localStorage.setItem('hiddenKeys', JSON.stringify([...state.hidden]));
   const active = state.directories.filter((directory) => directory.enabled !== false);
   const next = collectImages(active);
@@ -412,7 +412,7 @@ export function persistHiddenState() {
 }
 
 /** Hides (or unhides) a list of images; returns true when something changed. */
-export function setHidden(images, hidden) {
+function setHidden(images, hidden) {
   let changed = false;
   for (const image of images) {
     if (hidden && !state.hidden.has(image.key)) {
@@ -427,26 +427,7 @@ export function setHidden(images, hidden) {
   return changed;
 }
 
-export function toggleHidden(image) {
-  setHidden([image], !state.hidden.has(image.key));
-  renderDuplicatesDialog();
-  if (elements.compareDialog.open) renderCompare();
-}
-
-/** Keeps one member of a duplicate group and hides the rest. */
-export function keepOnly(image, group) {
-  setHidden(
-    group.filter((other) => other.key !== image.key),
-    true,
-  );
-  // Keeping an image should leave it visible even if it was hidden before.
-  setHidden([image], false);
-  duplicatesState.selected.clear();
-  renderDuplicatesDialog();
-  if (elements.compareDialog.open) renderCompare();
-}
-
-export function selectedImages() {
+function selectedImages() {
   const wanted = duplicatesState.selected;
   const found = [];
   const seen = new Set();
@@ -463,7 +444,7 @@ export function selectedImages() {
 }
 
 /** Drops removed images from the duplicate groups and the compare view. */
-export function pruneDuplicates(removedKeys) {
+function pruneDuplicates(removedKeys) {
   const prune = (groups) =>
     groups.map((group) => group.filter((image) => !removedKeys.has(image.key))).filter((group) => group.length > 1);
   duplicatesState.exactGroups = prune(duplicatesState.exactGroups);
@@ -547,7 +528,7 @@ function toastDisposal({ succeeded, trashFailed, deleteFailed }) {
   else if (trashFailed) toast(t('duplicatesTrashFailed')(trashFailed));
 }
 
-export async function trashImages(images) {
+async function trashImages(images) {
   const plan = disposalPlan(images);
   if (!plan.targets.length) return;
   const confirmed = await confirmDisposal(plan);
@@ -565,7 +546,7 @@ export async function trashImages(images) {
   if (elements.compareDialog.open) renderCompare();
 }
 
-export function restoreHidden() {
+function restoreHidden() {
   if (!state.hidden.size) return;
   state.hidden.clear();
   localStorage.removeItem('hiddenKeys');
@@ -593,7 +574,7 @@ async function pruneLibraryFingerprints(library, directoryIds) {
   return removed;
 }
 
-export async function scanDuplicates() {
+async function scanDuplicates() {
   if (duplicatesState.running) return;
   const scanGalleryId = state.activeGallery;
   duplicatesState.galleryId = scanGalleryId;
@@ -729,7 +710,7 @@ export async function scanDuplicates() {
 }
 
 /** Thumbnail for a duplicate row: memory -> cached 320 -> generate on demand. */
-export async function rowThumbnailUrl(image) {
+async function rowThumbnailUrl(image) {
   if (image.kind === 'video') return null;
   if (image.thumb && objectUrls.has(image.thumb.key)) return objectUrlFor(image.thumb.key);
   const cachedKey = thumbKeyFor(image.cacheKey, 320);
@@ -805,7 +786,7 @@ function releaseDuplicateThumb(img) {
   if (target) target.glyph.hidden = false;
 }
 
-export function createDuplicateRow(image, group) {
+function createDuplicateRow(image, group) {
   const hidden = state.hidden.has(image.key);
   const suggestedKey = suggestedKeepKey(group);
   const row = document.createElement('div');
@@ -887,7 +868,7 @@ export function createDuplicateRow(image, group) {
 }
 
 /** Updates the footer buttons without rebuilding the list (keeps scroll). */
-export function renderDuplicatesActions() {
+function renderDuplicatesActions() {
   if (!elements.duplicatesList) return;
   const selected = selectedImages();
   elements.duplicatesCompareButton.hidden = duplicatesState.running || selected.length < 2;
@@ -1327,16 +1308,16 @@ export function renderDuplicatesDialog() {
   if (previousScroll > 0) elements.duplicatesList.scrollTop = previousScroll;
 }
 
-export const compareUrls = new Set();
+const compareUrls = new Set();
 
 /** Shared zoom/pan state for every compare pane. 1 means fit the pane. */
-export const COMPARE_ZOOM_MIN = 1;
-export const COMPARE_ZOOM_MAX = 8;
+const COMPARE_ZOOM_MIN = 1;
+const COMPARE_ZOOM_MAX = 8;
 const COMPARE_ZOOM_STEP = 0.5;
 
-export let compareZoom = 1;
-export let comparePanX = 0;
-export let comparePanY = 0;
+let compareZoom = 1;
+let comparePanX = 0;
+let comparePanY = 0;
 
 let compareDrag = null;
 let compareViewKey = '';
@@ -1370,7 +1351,7 @@ function compareKeyFor(group) {
 }
 
 /** Syncs the shared transform, the zoom readouts and the toolbar buttons. */
-export function applyCompareView() {
+function applyCompareView() {
   compareZoom = clampCompare(compareZoom, COMPARE_ZOOM_MIN, COMPARE_ZOOM_MAX);
   const dialog = elements.compareDialog;
   const body = elements.compareBody;
@@ -1418,7 +1399,7 @@ export function applyCompareView() {
   if (compareFitButton) compareFitButton.disabled = compareZoom <= COMPARE_ZOOM_MIN;
 }
 
-export function setCompareZoom(value) {
+function setCompareZoom(value) {
   if (!Number.isFinite(value)) return;
   compareZoom = roundCompareZoom(clampCompare(value, COMPARE_ZOOM_MIN, COMPARE_ZOOM_MAX));
   if (compareZoom <= COMPARE_ZOOM_MIN) {
@@ -1428,7 +1409,7 @@ export function setCompareZoom(value) {
   applyCompareView();
 }
 
-export function zoomCompareBy(delta) {
+function zoomCompareBy(delta) {
   setCompareZoom(compareZoom + delta);
 }
 
@@ -1460,7 +1441,7 @@ function resetCompareView() {
  * from the fingerprint) first, then the largest file. Ties never get a badge,
  * so byte-identical copies of the same size are all treated equally.
  */
-export function suggestedKeepKey(images) {
+function suggestedKeepKey(images) {
   if (images.length < 2) return null;
   const scored = images.map((image) => {
     const record = fingerprintCache.get(image.cacheKey) || {};
@@ -1503,7 +1484,7 @@ export function suggestedKeepKey(images) {
   return uniqueLargest(scored, 'size');
 }
 
-export function compareVerdict(images) {
+function compareVerdict(images) {
   const records = images.map((image) => fingerprintCache.get(image.cacheKey) || {});
   const fulls = records.map((record) => record.full).filter(Boolean);
   if (fulls.length === images.length && new Set(fulls).size === 1) return t('compareExact');
@@ -1522,7 +1503,7 @@ export function compareVerdict(images) {
   return t('compareDifferent');
 }
 
-export async function mediaSourceUrl(image) {
+async function mediaSourceUrl(image) {
   if (image.absolutePath) return native.fileUrl(image.absolutePath);
   const file = await fileFor(image).catch(() => null);
   if (!file) return null;
@@ -1558,7 +1539,7 @@ function loadCompareThumbnail(img, image) {
     .catch(() => {});
 }
 
-export function openCompare(group, primaryKey) {
+function openCompare(group, primaryKey) {
   compareGroupIndex = duplicatesFilteredGroups.indexOf(group);
   compareOverlayChoice = null;
   compareSplit = 0.5;
@@ -1576,7 +1557,7 @@ export function openCompare(group, primaryKey) {
   renderCompare();
 }
 
-export function clearCompareUrls() {
+function clearCompareUrls() {
   for (const url of compareUrls) URL.revokeObjectURL(url);
   compareUrls.clear();
 }
@@ -1776,7 +1757,7 @@ function buildCompareOverlay(group, keepKeys, suggestedKey) {
   return wrap;
 }
 
-export async function renderCompare() {
+async function renderCompare() {
   const body = elements.compareBody;
   if (!body) return;
   const compareState = duplicatesState.compare;

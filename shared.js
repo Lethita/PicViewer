@@ -86,7 +86,7 @@ export function thumbKeyFor(cacheKey, width) {
  */
 export function sameImageSet(left, right) {
   if (left.length !== right.length) return false;
-  const identity = (image) => JSON.stringify([image.key, image.cacheKey ?? image.key]);
+  const identity = (image) => `${image.key}\u0000${image.cacheKey ?? image.key}`;
   const identities = new Set(left.map(identity));
   return right.every((image) => identities.has(identity(image)));
 }

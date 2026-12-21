@@ -3,22 +3,22 @@
 import { dropObjectUrlsFor, elements, newId, state } from './state.js';
 import { planThumbnailEvictions } from './shared.js';
 
-export const THUMBNAIL_BYTES_LIMIT = 200 * 1024 * 1024;
+const THUMBNAIL_BYTES_LIMIT = 200 * 1024 * 1024;
 
-export const THUMBNAIL_COUNT_LIMIT = 20000;
+const THUMBNAIL_COUNT_LIMIT = 20000;
 
-export const DB_NAME = 'shiguang-db';
+const DB_NAME = 'shiguang-db';
 
-export const DB_VERSION = 7;
+const DB_VERSION = 7;
 
 /* -------------------------------------------------------------------------- */
 /* state                                                                      */
 
-export let thumbnailTrimRunning = false;
+let thumbnailTrimRunning = false;
 
-export let dbPromise = null;
+let dbPromise = null;
 
-export function openDb() {
+function openDb() {
   if (!dbPromise) {
     dbPromise = new Promise((resolve, reject) => {
       const request = indexedDB.open(DB_NAME, DB_VERSION);
@@ -47,7 +47,7 @@ export function openDb() {
   return dbPromise;
 }
 
-export async function dbRun(storeName, mode, action) {
+async function dbRun(storeName, mode, action) {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, mode);
@@ -68,16 +68,16 @@ export async function dbRun(storeName, mode, action) {
 
 export const dbGet = (store, key) => dbRun(store, 'readonly', (objectStore) => objectStore.get(key));
 
-export const dbGetRange = (store, range) => dbRun(store, 'readonly', (objectStore) => objectStore.getAll(range));
+const dbGetRange = (store, range) => dbRun(store, 'readonly', (objectStore) => objectStore.getAll(range));
 
 export const dbPut = (store, value, key) =>
   key === undefined
     ? dbRun(store, 'readwrite', (objectStore) => objectStore.put(value))
     : dbRun(store, 'readwrite', (objectStore) => objectStore.put(value, key));
 
-export const dbDelete = (store, key) => dbRun(store, 'readwrite', (objectStore) => objectStore.delete(key));
+const dbDelete = (store, key) => dbRun(store, 'readwrite', (objectStore) => objectStore.delete(key));
 
-export const dbAll = (store) => dbRun(store, 'readonly', (objectStore) => objectStore.getAll());
+const dbAll = (store) => dbRun(store, 'readonly', (objectStore) => objectStore.getAll());
 
 export async function loadGalleries() {
   let galleries = await dbAll('galleries');
@@ -146,7 +146,7 @@ export const saveSource = (source) => dbPut('sources', source);
 export const removeSource = (id) => dbDelete('sources', id);
 
 /** Favorites are stored per gallery so each gallery has its own set. */
-export const favoriteRecordKey = (galleryId, imageKey) => `${galleryId}\u0000${imageKey}`;
+const favoriteRecordKey = (galleryId, imageKey) => `${galleryId}\u0000${imageKey}`;
 
 export async function loadFavoritesFor(galleryId) {
   state.favorites = new Set();
@@ -230,9 +230,9 @@ export async function pruneFavorites(directoryIds) {
   }
 }
 
-export const pendingSeen = new Set();
+const pendingSeen = new Set();
 
-export let seenFlushTimer = null;
+let seenFlushTimer = null;
 
 export function markSeen(image) {
   if (!image || state.seen.has(image.key)) return;
@@ -274,13 +274,13 @@ export async function clearSeen() {
 }
 
 /** In-memory estimate of the thumbnail cache, refreshed by every trim pass. */
-export const thumbnailStats = { bytes: 0, count: 0 };
+const thumbnailStats = { bytes: 0, count: 0 };
 
 // Trims go back to this fraction of both hard limits, leaving headroom so a
 // handful of writes after a trim does not immediately trigger another full
 // cursor scan (which is what made the old immediate-trim-on-every-write path
 // scan the entire store over and over during a large import).
-export const THUMBNAIL_TRIM_TARGET_RATIO = 0.85;
+const THUMBNAIL_TRIM_TARGET_RATIO = 0.85;
 
 const THUMBNAIL_TRIM_DELAY_MS = 1500;
 
@@ -306,7 +306,7 @@ export function getThumbnail(thumbKey) {
  * request is remembered and the pass goes around once more after it finishes
  * (the old code dropped it, leaving the cache over budget until a later write).
  */
-export function scheduleThumbnailTrim() {
+function scheduleThumbnailTrim() {
   if (thumbnailTrimRunning) {
     thumbnailTrimPending = true;
     return;
@@ -459,15 +459,15 @@ export async function trimThumbnailCache() {
 
 // The index is sharded so a 20k image folder never becomes one multi-megabyte
 // IndexedDB value that has to be cloned in a single hit on startup.
-export const INDEX_VERSION = 3;
+const INDEX_VERSION = 3;
 
-export const INDEX_CHUNK_SIZE = 1000;
+const INDEX_CHUNK_SIZE = 1000;
 
-export const indexChunkKey = (directoryId, chunk) => `${directoryId}#${String(chunk).padStart(4, '0')}`;
+const indexChunkKey = (directoryId, chunk) => `${directoryId}#${String(chunk).padStart(4, '0')}`;
 
-export const indexMetaKey = (directoryId) => `${directoryId}#meta`;
+const indexMetaKey = (directoryId) => `${directoryId}#meta`;
 
-export const indexRange = (directoryId) => IDBKeyRange.bound(`${directoryId}#0000`, `${directoryId}#9999`);
+const indexRange = (directoryId) => IDBKeyRange.bound(`${directoryId}#0000`, `${directoryId}#9999`);
 
 export async function readCachedIndex(directoryId) {
   try {

@@ -122,6 +122,10 @@ document.addEventListener('keydown', (event) => {
   }
 });
 
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') flushSeen();
+});
+
 window.addEventListener('beforeunload', () => {
   flushSeen();
   releaseCoverUrls();

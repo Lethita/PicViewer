@@ -4,13 +4,13 @@ import { directoryMap, subdirectoryHandles } from './state.js';
 import { cacheKeyFor, dhashFromGrid, isFlatGrid } from './shared.js';
 import * as native from './native.js';
 
-export const workerJobs = new Map();
+const workerJobs = new Map();
 
-export let workerSeq = 0;
+let workerSeq = 0;
 
 export const supportsBitmap = typeof createImageBitmap === 'function';
 
-export const thumbnailWorker = (() => {
+const thumbnailWorker = (() => {
   if (!('Worker' in window) || !('OffscreenCanvas' in window)) return null;
   try {
     return new Worker('./thumbnail-worker.js');
@@ -32,7 +32,7 @@ if (thumbnailWorker) {
 /* -------------------------------------------------------------------------- */
 /* IndexedDB                                                                  */
 
-export async function resolveFileHandle(directoryId, rootHandle, relativePath) {
+async function resolveFileHandle(directoryId, rootHandle, relativePath) {
   const parts = relativePath.split('/').filter(Boolean);
   const fileName = parts.pop();
   let directory = rootHandle;
@@ -54,7 +54,7 @@ export async function resolveFileHandle(directoryId, rootHandle, relativePath) {
 const handleWritePermissions = new WeakMap();
 
 /** Asks once for read-write access on a browser folder handle. */
-export function ensureHandleWritable(handle) {
+function ensureHandleWritable(handle) {
   if (!handle || typeof handle.requestPermission !== 'function') return Promise.resolve(true);
   let pending = handleWritePermissions.get(handle);
   if (!pending) {
@@ -113,7 +113,7 @@ export async function fileFor(image) {
   return file;
 }
 
-export function workerThumbnail(file, width) {
+function workerThumbnail(file, width) {
   return new Promise((resolve, reject) => {
     const id = ++workerSeq;
     workerJobs.set(id, { resolve, reject });
@@ -223,11 +223,11 @@ export async function videoPosterFromFile(file, width) {
   }
 }
 
-export let videoPosterUnavailable = false;
+let videoPosterUnavailable = false;
 
-export const coverUrls = new Map();
+const coverUrls = new Map();
 
-export const COVER_URL_LIMIT = 200;
+const COVER_URL_LIMIT = 200;
 
 export async function requestVideoPoster(path, width) {
   if (videoPosterUnavailable) return null;
@@ -261,7 +261,7 @@ export async function coverUrlFor(image) {
   return `${url}#t=0.1`;
 }
 
-export async function digestHex(buffer) {
+async function digestHex(buffer) {
   const digest = await crypto.subtle.digest('SHA-256', buffer);
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }

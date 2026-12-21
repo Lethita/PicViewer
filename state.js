@@ -2,7 +2,7 @@
 
 import { messages } from './i18n.js';
 
-export const OBJECT_URL_LIMIT = 600;
+const OBJECT_URL_LIMIT = 600;
 
 const storedLocale = localStorage.getItem('locale');
 
